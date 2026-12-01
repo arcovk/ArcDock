@@ -19,7 +19,7 @@ A lightweight desktop dock and game poster launcher for Windows 10 and Windows 1
   ### ⚡ Стартиране
   1. 📥 Изтеглете последната версия от **[Releases](https://github.com/arcovk/ArcDock/releases)**.
   2. 📦 Разархивирайте и стартирайте `ArcDock.exe`.
-  3. ⚙️ Отворете програмата от иконата в трея (или с десен бутон върху док), за да създавате нови групи и да променяте настройките.
+  3. ⚙️ Отворете програмата от иконата в трея.
 
   </details>
 
@@ -35,7 +35,7 @@ A lightweight desktop dock and game poster launcher for Windows 10 and Windows 1
 ### ⚡ Quick Start
 1. 📥 Download the latest archive from **[Releases](https://github.com/arcovk/ArcDock/releases)**.
 2. 📦 Extract the files and run `ArcDock.exe`.
-3. ⚙️ Open the menu from the System Tray icon (or right-click a dock) to create docks and adjust settings.
+3. ⚙️ Open the menu from the System Tray icon.
 
 <img width="291" height="551" alt="Screenshot_5" src="https://github.com/user-attachments/assets/e8742044-8753-4ace-b0de-5330dcea66fc" />
 <img width="766" height="429" alt="Screenshot_6" src="https://github.com/user-attachments/assets/ad0c3d04-dbcd-43ae-905a-59887cf0acdd" />
