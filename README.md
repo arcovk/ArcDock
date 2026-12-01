@@ -1,9 +1,5 @@
 # 🚀 ArcDock
 
-![Platform](https://shields.io)
-![Portable](https://shields.io)
-![License](https://shields.io)
-
 A lightweight desktop dock and game poster launcher for Windows 10 and Windows 11.
 
 <details>
