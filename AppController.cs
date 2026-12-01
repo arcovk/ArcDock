@@ -5,6 +5,7 @@ using System.Linq;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
+using System.Windows.Threading;
 using Microsoft.Win32;
 using WF = System.Windows.Forms;
 
@@ -21,17 +22,21 @@ namespace ArcDock
         public void Start()
         {
             Config = AppConfig.Load();
-            Config.AllowOnline = true;       // сваляне на постери - винаги включено
-            Config.DesktopPeekFix = true;    // докове видими при Win+D - винаги включено
+            Loc.Lang = Config.Language == "bg" ? "bg" : "en";
             Themes.Apply(Config.Theme);
-            Autostart.MigrateFromOld();
-            DesktopWatcher.Enabled = Config.DesktopPeekFix;
             DesktopWatcher.Start();
-            DesktopWatcher.Recheck();
 
             foreach (var d in Config.Docks.ToList()) Open(d);
             BuildTray();
-            tray.ShowBalloonTip(3000, "ArcDock", "Работи в System Tray. Кликни иконата за меню.", WF.ToolTipIcon.Info);
+            tray.ShowBalloonTip(3000, "ArcDock", Loc.T("Работи в System Tray. Кликни иконата за меню.", "Running in the system tray. Click the icon for the menu."), WF.ToolTipIcon.Info);
+
+            var warmup = new DispatcherTimer { Interval = TimeSpan.FromSeconds(4) };
+            warmup.Tick += (s, e) => { warmup.Stop(); Memory.Trim(); };
+            warmup.Start();
+
+            var idle = new DispatcherTimer { Interval = TimeSpan.FromSeconds(15) };
+            idle.Tick += (s, e) => Memory.IdleTick();
+            idle.Start();
         }
 
         void Open(DockConfig d)
@@ -52,7 +57,7 @@ namespace ArcDock
             var d = new DockConfig
             {
                 Type = type,
-                Name = (type == "Icons" ? "Програми " : "Игри ") + n,
+                Name = (type == "Icons" ? Loc.T("Програми ", "Programs ") : Loc.T("Игри ", "Games ")) + n,
                 X = 100 + off, Y = 100 + off
             };
             Config.Docks.Add(d);
@@ -65,17 +70,16 @@ namespace ArcDock
             bool dir = Directory.Exists(p);
             string baseName = dir ? Path.GetFileName(p.TrimEnd('\\')) : Path.GetFileNameWithoutExtension(p);
             var it = new DockItem { Name = baseName, SourceName = baseName, Path = p };
-            if (Desktop.IsOnDesktop(p))
+            if (Desktop.IsOnDesktop(p) && Desktop.Hide(p))
             {
-                var np = Desktop.Move(p, Path.Combine(AppConfig.Dir, "Stash", d.Id));
-                if (np != null) { it.OriginalPath = p; it.Path = np; }
+                it.OriginalPath = p;
+                Native.RefreshDesktop();
             }
             d.Items.Add(it);
             Save();
             return it;
         }
 
-        // Връща елемента на десктопа (файл на мястото му / системна икона отново видима)
         bool RestoreToDesktop(DockItem it)
         {
             if (it.HidDesktopIcon)
@@ -86,19 +90,21 @@ namespace ArcDock
                 return true;
             }
             if (it.OriginalPath == null || string.IsNullOrEmpty(it.Path)) return true;
-            if (File.Exists(it.Path) || Directory.Exists(it.Path))
+            if (!File.Exists(it.Path) && !Directory.Exists(it.Path)) return true;
+
+            bool inPlace = string.Equals(it.Path, it.OriginalPath, StringComparison.OrdinalIgnoreCase);
+            bool ok = inPlace
+                ? Desktop.Show(it.Path)
+                : Desktop.Move(it.Path, Path.GetDirectoryName(it.OriginalPath)) != null;
+            if (!ok)
             {
-                var back = Desktop.Move(it.Path, Path.GetDirectoryName(it.OriginalPath));
-                if (back == null)
-                {
-                    MessageWindow.Info("Не успях да върна елемента", "\"" + it.Name + "\" не можа да се върне на десктопа (може да е отворен или заключен). Затвори го и опитай пак.");
-                    return false;
-                }
+                MessageWindow.Info(Loc.T("Не успях да върна елемента", "Couldn't restore the item"), "\"" + it.Name + "\" " + Loc.T("не можа да се върне на десктопа (може да е отворен или заключен). Затвори го и опитай пак.", "could not be returned to the desktop (it may be open or locked). Close it and try again."));
+                return false;
             }
+            Native.RefreshDesktop();
             return true;
         }
 
-        // Маха елемента от дока; ако е бил взет от десктопа, го връща на същото място.
         public bool RemoveItem(DockConfig d, DockItem it)
         {
             if (!RestoreToDesktop(it)) return false;
@@ -107,7 +113,6 @@ namespace ArcDock
             return true;
         }
 
-        // Системна икона (Този компютър, Кошче...). hide=true -> скрива я от десктопа
         public DockItem AddShellItem(DockConfig d, string parse, string name, bool hide)
         {
             if (d.Items.Any(i => i.Path == parse)) return null;
@@ -123,19 +128,12 @@ namespace ArcDock
             return it;
         }
 
-        public void Move(DockConfig d, DockItem it, int dir)
-        {
-            int i = d.Items.IndexOf(it), j = i + dir;
-            if (i < 0 || j < 0 || j >= d.Items.Count) return;
-            d.Items.RemoveAt(i);
-            d.Items.Insert(j, it);
-            Save();
-        }
-
         public void DeleteDock(DockConfig d)
         {
-            if (!MessageWindow.Ask("Изтриване на дока",
-                $"Да изтрия ли \"{d.Name}\"?\nИконите, които са били на десктопа, ще се върнат там.", "Изтрий", "Отказ")) return;
+            if (!MessageWindow.Ask(Loc.T("Изтриване на дока", "Delete dock"),
+                Loc.T($"Да изтрия ли \"{d.Name}\"?\nИконите, които са били на десктопа, ще се върнат там.",
+                      $"Delete \"{d.Name}\"?\nIcons that came from the desktop will be returned there."),
+                Loc.T("Изтрий", "Delete"), Loc.T("Отказ", "Cancel"))) return;
             foreach (var it in d.Items) RestoreToDesktop(it);
             if (settings.TryGetValue(d.Id, out var sw)) sw.Close();
             if (wins.TryGetValue(d.Id, out var w)) { w.Close(); wins.Remove(d.Id); }
@@ -154,11 +152,33 @@ namespace ArcDock
 
         public void RenameDock(DockConfig d)
         {
-            var n = PromptWindow.Ask("Преименуване на дока", d.Name);
+            var n = PromptWindow.Ask(Loc.T("Преименуване на дока", "Rename dock"), d.Name);
             if (string.IsNullOrWhiteSpace(n)) return;
             d.Name = n.Trim();
             wins[d.Id].Title = d.Name;
             Save();
+        }
+
+        void SetLanguage(string lang)
+        {
+            Loc.Lang = lang;
+            Config.Language = lang;
+            Save();
+            foreach (var sw in settings.Values.ToList()) sw.Close();
+            foreach (var w in wins.Values) w.Rebuild();
+        }
+
+        void ReturnAll()
+        {
+            if (!MessageWindow.Ask(Loc.T("Върни всички икони", "Return all icons"),
+                Loc.T("Всички икони, взети от десктопа, ще се върнат там и ще се махнат от доковете. Продължаваш ли?",
+                      "All icons taken from the desktop will return there and be removed from the docks. Continue?"),
+                Loc.T("Върни", "Return"), Loc.T("Отказ", "Cancel"))) return;
+            foreach (var d in Config.Docks)
+                foreach (var it in d.Items.Where(i => i.OriginalPath != null || i.HidDesktopIcon).ToList())
+                    if (RestoreToDesktop(it)) d.Items.Remove(it);
+            Save();
+            foreach (var w in wins.Values) w.Rebuild();
         }
 
         void LockAll(bool v)
@@ -167,7 +187,6 @@ namespace ArcDock
             Save();
         }
 
-        // ---------- System Tray (модерно WPF меню) ----------
         System.Drawing.Icon LoadTrayIcon()
         {
             try
@@ -212,36 +231,43 @@ namespace ArcDock
         ContextMenu BuildTrayMenu()
         {
             var m = new ContextMenu();
-            m.Items.Add(UI.Mi("Създай нов док за програми и папки", () => NewDock("Icons")));
-            m.Items.Add(UI.Mi("Създай нов гейминг док (постери)", () => NewDock("Posters")));
+            m.Items.Add(UI.Mi(Loc.T("Създай нов док за програми и папки", "Create a new program & folder dock"), () => NewDock("Icons")));
+            m.Items.Add(UI.Mi(Loc.T("Създай нов гейминг док (постери)", "Create a new gaming dock (posters)"), () => NewDock("Posters")));
             m.Items.Add(new Separator());
 
             foreach (var d in Config.Docks.ToList())
             {
                 var sub = new MenuItem { Header = d.Name };
-                sub.Items.Add(UI.Mi("Настройки…", () => OpenSettings(d)));
-                sub.Items.Add(UI.Mi("Преименувай…", () => RenameDock(d)));
-                sub.Items.Add(UI.Mi("Заключен", () => { d.Locked = !d.Locked; Save(); wins[d.Id].Rebuild(); }, d.Locked));
-                sub.Items.Add(UI.Mi("Върни на видимо място", () => { d.X = 100; d.Y = 100; wins[d.Id].Left = 100; wins[d.Id].Top = 100; Save(); }));
+                sub.Items.Add(UI.Mi(Loc.T("Настройки…", "Settings…"), () => OpenSettings(d)));
+                sub.Items.Add(UI.Mi(Loc.T("Преименувай…", "Rename…"), () => RenameDock(d)));
+                sub.Items.Add(UI.Mi(Loc.T("Заключен", "Locked"), () => { d.Locked = !d.Locked; Save(); wins[d.Id].Rebuild(); }, d.Locked));
+                sub.Items.Add(UI.Mi(Loc.T("Върни на видимо място", "Move to a visible spot"), () => { d.X = 100; d.Y = 100; wins[d.Id].Left = 100; wins[d.Id].Top = 100; Save(); }));
                 m.Items.Add(sub);
             }
             if (Config.Docks.Count > 0) m.Items.Add(new Separator());
 
-            m.Items.Add(UI.Mi("Заключи всички докове", () => LockAll(true)));
-            m.Items.Add(UI.Mi("Отключи всички докове", () => LockAll(false)));
+            m.Items.Add(UI.Mi(Loc.T("Заключи всички докове", "Lock all docks"), () => LockAll(true)));
+            m.Items.Add(UI.Mi(Loc.T("Отключи всички докове", "Unlock all docks"), () => LockAll(false)));
 
-            var theme = new MenuItem { Header = "Цветова тема" };
+            m.Items.Add(UI.Mi(Loc.T("Върни всички икони на десктопа", "Return all icons to desktop"), ReturnAll));
+
+            var theme = new MenuItem { Header = Loc.T("Цветова тема", "Color theme") };
             foreach (var t in Themes.All)
             {
                 var key = t.Key;
-                theme.Items.Add(UI.Mi(t.Title, () => { Config.Theme = key; Themes.Apply(key); Save(); }, Config.Theme == key));
+                theme.Items.Add(UI.Mi(Themes.NameOf(t), () => { Config.Theme = key; Themes.Apply(key); Save(); }, Config.Theme == key));
             }
             m.Items.Add(theme);
+
+            var lang = new MenuItem { Header = "Език / Language" };
+            lang.Items.Add(UI.Mi("Български", () => SetLanguage("bg"), Loc.Lang == "bg"));
+            lang.Items.Add(UI.Mi("English", () => SetLanguage("en"), Loc.Lang == "en"));
+            m.Items.Add(lang);
             m.Items.Add(new Separator());
 
-            m.Items.Add(UI.Mi("Стартирай с Windows", () => Autostart.Set(!Autostart.Get()), Autostart.Get()));
+            m.Items.Add(UI.Mi(Loc.T("Стартирай с Windows", "Start with Windows"), () => Autostart.Set(!Autostart.Get()), Autostart.Get()));
             m.Items.Add(new Separator());
-            m.Items.Add(UI.Mi("Изход", Exit));
+            m.Items.Add(UI.Mi(Loc.T("Изход", "Exit"), Exit));
             UI.KeepOnTop(m);
             return m;
         }
@@ -269,21 +295,6 @@ namespace ArcDock
             using var k = Registry.CurrentUser.OpenSubKey(Key, true);
             if (on) k.SetValue("ArcDock", "\"" + Environment.ProcessPath + "\"");
             else k.DeleteValue("ArcDock", false);
-        }
-
-        // ако старата версия е била в автостарт - прехвърляме към ArcDock
-        public static void MigrateFromOld()
-        {
-            try
-            {
-                using var k = Registry.CurrentUser.OpenSubKey(Key, true);
-                if (k?.GetValue("VeBest") != null)
-                {
-                    k.DeleteValue("VeBest", false);
-                    k.SetValue("ArcDock", "\"" + Environment.ProcessPath + "\"");
-                }
-            }
-            catch { }
         }
     }
 }

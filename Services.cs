@@ -17,7 +17,6 @@ using Microsoft.Win32;
 
 namespace ArcDock
 {
-    // ---------- Стартиране ----------
     public static class Launcher
     {
         public static void Run(DockItem it)
@@ -27,7 +26,7 @@ namespace ArcDock
                 string target = it.Path;
                 if (string.IsNullOrEmpty(target) && !string.IsNullOrEmpty(it.SteamAppId))
                     target = "steam://rungameid/" + it.SteamAppId;
-                if (target.StartsWith("::{"))   // системна икона (Този компютър, Кошче...)
+                if (target.StartsWith("::{"))
                 {
                     Process.Start(new ProcessStartInfo("explorer.exe", "shell:" + target) { UseShellExecute = true });
                     return;
@@ -37,11 +36,10 @@ namespace ArcDock
                     psi.WorkingDirectory = Path.GetDirectoryName(target);
                 Process.Start(psi);
             }
-            catch (Exception ex) { MessageWindow.Info("Грешка при стартиране", ex.Message); }
+            catch (Exception ex) { MessageWindow.Info(Loc.T("Грешка при стартиране", "Launch error"), ex.Message); }
         }
     }
 
-    // ---------- Win32 помощници ----------
     public static class Native
     {
         [StructLayout(LayoutKind.Sequential)] struct POINT { public int X, Y; }
@@ -58,14 +56,14 @@ namespace ArcDock
         [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
         [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr h, int attr, out int val, int size);
 
-        static string Class(IntPtr h) { var sb = new StringBuilder(256); GetClassName(h, sb, 256); return sb.ToString(); }
+        static readonly StringBuilder classBuf = new StringBuilder(256);
+        static string Class(IntPtr h) { classBuf.Clear(); GetClassName(h, classBuf, 256); return classBuf.ToString(); }
 
-        // Дали точката (в пиксели) е върху самия десктоп? Прозрачните зони на собствения ни док се броят за десктоп.
         public static bool IsDesktopAt(int x, int y, IntPtr ownWindow)
         {
             var h = WindowFromPoint(new POINT { X = x, Y = y });
             if (h == IntPtr.Zero) return false;
-            var root = GetAncestor(h, 2 /* GA_ROOT */);
+            var root = GetAncestor(h, 2);
             if (root == IntPtr.Zero) root = h;
             if (root == ownWindow) return true;
             var c = Class(root);
@@ -76,7 +74,6 @@ namespace ArcDock
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string cls, string title);
         [DllImport("user32.dll")] static extern bool PostMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
 
-        // Опреснява иконите на десктопа (като F5)
         public static void RefreshDesktop()
         {
             try
@@ -98,9 +95,8 @@ namespace ArcDock
 
         public delegate void WinEventProc(IntPtr hook, uint ev, IntPtr hwnd, int idObject, int idChild, uint thread, uint time);
         [DllImport("user32.dll")] static extern IntPtr SetWinEventHook(uint evMin, uint evMax, IntPtr mod, WinEventProc cb, uint pid, uint tid, uint flags);
-        public static IntPtr Hook(uint evMin, uint evMax, WinEventProc cb) => SetWinEventHook(evMin, evMax, IntPtr.Zero, cb, 0, 0, 0 /* OUTOFCONTEXT */);
+        public static IntPtr Hook(uint evMin, uint evMax, WinEventProc cb) => SetWinEventHook(evMin, evMax, IntPtr.Zero, cb, 0, 0, 0);
 
-        // Има ли видим, неминимизиран прозорец на друго приложение?
         public static bool AnyAppWindow()
         {
             uint me = (uint)Environment.ProcessId;
@@ -109,7 +105,7 @@ namespace ArcDock
             {
                 if (!IsWindowVisible(h) || IsIconic(h)) return true;
                 int ex = GetWindowLong(h, -20);
-                if ((ex & 0x80) != 0 && (ex & 0x40000) == 0) return true;   // tool window
+                if ((ex & 0x80) != 0 && (ex & 0x40000) == 0) return true;
                 if (GetWindowTextLength(h) == 0) return true;
                 GetWindowThreadProcessId(h, out uint pid);
                 if (pid == me) return true;
@@ -123,48 +119,78 @@ namespace ArcDock
         }
     }
 
-    // ---------- Win+D: когато десктопът е показан, докът се вдига над него ----------
-    // Реагира веднага на събития на Windows (смяна на фокус, минимизиране), затова премигването е минимално.
     public static class DesktopWatcher
     {
         public static event Action<bool> Changed;
         public static bool Shown { get; private set; }
-        public static bool Enabled { get; set; } = true;
-        static DispatcherTimer timer;
-        static Native.WinEventProc proc;   // държим го жив
+
+        static readonly int[] delays = { 40, 120, 300 };
+        static DispatcherTimer idle, burst;
+        static Native.WinEventProc proc;
+        static int step;
 
         public static void Start()
         {
-            if (timer != null) return;
+            if (proc != null) return;
             proc = OnEvent;
-            Native.Hook(0x0003, 0x0003, proc);   // EVENT_SYSTEM_FOREGROUND
-            Native.Hook(0x0016, 0x0017, proc);   // MINIMIZESTART..MINIMIZEEND
-            timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1000) };   // резервна проверка
-            timer.Tick += (s, e) => Check();
-            timer.Start();
+            Native.Hook(0x0003, 0x0003, proc);
+            Native.Hook(0x0016, 0x0017, proc);
+            idle = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
+            idle.Tick += (s, e) => Check();
+            idle.Start();
+            burst = new DispatcherTimer();
+            burst.Tick += OnBurst;
+            Check();
         }
 
         static void OnEvent(IntPtr hook, uint ev, IntPtr hwnd, int idObject, int idChild, uint thread, uint time)
         {
             Check();
-            foreach (var ms in new[] { 40, 120, 300 })   // прозорците се минимизират последователно
-            {
-                var t = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(ms) };
-                t.Tick += (s, e) => { t.Stop(); Check(); };
-                t.Start();
-            }
+            step = 0;
+            burst.Stop();
+            burst.Interval = TimeSpan.FromMilliseconds(delays[0]);
+            burst.Start();
         }
 
-        public static void Recheck() => Check();
+        static void OnBurst(object sender, EventArgs e)
+        {
+            Check();
+            if (++step < delays.Length) burst.Interval = TimeSpan.FromMilliseconds(delays[step]);
+            else burst.Stop();
+        }
 
         static void Check()
         {
-            bool now = Enabled && !Native.AnyAppWindow();
+            bool now = !Native.AnyAppWindow();
             if (now != Shown) { Shown = now; Changed?.Invoke(now); }
         }
     }
 
-    // ---------- Икони с висока резолюция (до 256px) през Windows Shell ----------
+    public static class Memory
+    {
+        [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
+        [DllImport("kernel32.dll")] static extern bool SetProcessWorkingSetSize(IntPtr process, IntPtr min, IntPtr max);
+
+        static DateTime last = DateTime.UtcNow;
+        static bool dirty = true;
+
+        public static void Touch() { last = DateTime.UtcNow; dirty = true; }
+
+        public static void IdleTick()
+        {
+            if (dirty && (DateTime.UtcNow - last).TotalSeconds >= 30) Trim();
+        }
+
+        public static void Trim()
+        {
+            dirty = false;
+            GC.Collect(2, GCCollectionMode.Forced, true, true);
+            GC.WaitForPendingFinalizers();
+            GC.Collect();
+            SetProcessWorkingSetSize(GetCurrentProcess(), (IntPtr)(-1), (IntPtr)(-1));
+        }
+    }
+
     public static class IconLoader
     {
         [StructLayout(LayoutKind.Sequential)] struct SIZE { public int cx, cy; }
@@ -172,48 +198,97 @@ namespace ArcDock
         [ComImport, Guid("bcc18b79-ba16-442f-80c4-8a59c30c463b"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
         interface IShellItemImageFactory { [PreserveSig] int GetImage(SIZE size, int flags, out IntPtr hbm); }
 
+        [ComImport, Guid("00021401-0000-0000-C000-000000000046")]
+        class ShellLink { }
+
+        [ComImport, Guid("000214F9-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        interface IShellLinkW
+        {
+            void GetPath([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder file, int cch, IntPtr fd, uint flags);
+            void GetIDList(out IntPtr pidl);
+            void SetIDList(IntPtr pidl);
+            void GetDescription([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder name, int cch);
+            void SetDescription([MarshalAs(UnmanagedType.LPWStr)] string name);
+            void GetWorkingDirectory([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder dir, int cch);
+            void SetWorkingDirectory([MarshalAs(UnmanagedType.LPWStr)] string dir);
+            void GetArguments([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder args, int cch);
+            void SetArguments([MarshalAs(UnmanagedType.LPWStr)] string args);
+            void GetHotkey(out short hotkey);
+            void SetHotkey(short hotkey);
+            void GetShowCmd(out int showCmd);
+            void SetShowCmd(int showCmd);
+            void GetIconLocation([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder iconPath, int cch, out int icon);
+            void SetIconLocation([MarshalAs(UnmanagedType.LPWStr)] string iconPath, int icon);
+            void SetRelativePath([MarshalAs(UnmanagedType.LPWStr)] string path, uint reserved);
+            void Resolve(IntPtr hwnd, uint flags);
+            void SetPath([MarshalAs(UnmanagedType.LPWStr)] string path);
+        }
+
         [DllImport("shell32.dll", CharSet = CharSet.Unicode, PreserveSig = false)]
         static extern void SHCreateItemFromParsingName(string path, IntPtr pbc, ref Guid riid,
             [MarshalAs(UnmanagedType.Interface)] out IShellItemImageFactory ppv);
 
         [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr h);
 
-        static readonly Dictionary<string, BitmapSource> cache = new Dictionary<string, BitmapSource>();
+        static readonly int[] buckets = { 32, 48, 64, 96, 128, 192, 256 };
+        static readonly Dictionary<string, (int Size, BitmapSource Img)> cache = new Dictionary<string, (int, BitmapSource)>();
 
-        public static BitmapSource Get(string path)
+        static int Bucket(double pixels)
+        {
+            foreach (var b in buckets) if (pixels <= b) return b;
+            return 256;
+        }
+
+        public static BitmapSource Get(string path, double pixels)
         {
             if (string.IsNullOrEmpty(path)) return null;
-            if (cache.TryGetValue(path, out var c)) return c;
+            int size = Bucket(pixels);
+            if (cache.TryGetValue(path, out var hit) && hit.Size == size) return hit.Img;
             BitmapSource r = null;
-            try { r = Shell(ResolveIconPath(path)); } catch { }
-            if (r == null) { try { r = Shell(path); } catch { } }
-            if (r != null) cache[path] = r;
+            try { r = Shell(ResolveIconPath(path), size); } catch { }
+            if (r == null) { try { r = Shell(path, size); } catch { } }
+            if (r != null) cache[path] = (size, r);
             return r;
         }
 
-        static BitmapSource Shell(string path)
+        static BitmapSource Shell(string path, int size)
         {
             var iid = typeof(IShellItemImageFactory).GUID;
             SHCreateItemFromParsingName(path, IntPtr.Zero, ref iid, out var f);
-            int hr = f.GetImage(new SIZE { cx = 256, cy = 256 }, 0x4 /* ICONONLY */, out var h);
-            if (hr != 0 || h == IntPtr.Zero) return null;
             try
             {
-                var src = Imaging.CreateBitmapSourceFromHBitmap(h, IntPtr.Zero, Int32Rect.Empty, BitmapSizeOptions.FromEmptyOptions());
-                src.Freeze();
-                return src;
+                int hr = f.GetImage(new SIZE { cx = size, cy = size }, 0x4, out var h);
+                if (hr != 0 || h == IntPtr.Zero) return null;
+                try
+                {
+                    var src = Imaging.CreateBitmapSourceFromHBitmap(h, IntPtr.Zero, Int32Rect.Empty, BitmapSizeOptions.FromEmptyOptions());
+                    src.Freeze();
+                    return src;
+                }
+                finally { DeleteObject(h); }
             }
-            finally { DeleteObject(h); }
+            finally { Marshal.ReleaseComObject(f); }
+        }
+
+        static void ReadLink(string lnk, out string target, out string icon)
+        {
+            var link = (IShellLinkW)new ShellLink();
+            try
+            {
+                ((System.Runtime.InteropServices.ComTypes.IPersistFile)link).Load(lnk, 0);
+                var sb = new StringBuilder(520);
+                link.GetPath(sb, sb.Capacity, IntPtr.Zero, 0);
+                target = sb.ToString();
+                sb.Clear();
+                link.GetIconLocation(sb, sb.Capacity, out _);
+                icon = sb.ToString();
+            }
+            finally { Marshal.ReleaseComObject(link); }
         }
 
         public static string ShortcutTarget(string lnk)
         {
-            try
-            {
-                dynamic sh = Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell"));
-                dynamic l = sh.CreateShortcut(lnk);
-                return (string)l.TargetPath;
-            }
+            try { ReadLink(lnk, out var target, out _); return target; }
             catch { return null; }
         }
 
@@ -224,10 +299,8 @@ namespace ArcDock
                 var ext = Path.GetExtension(p).ToLowerInvariant();
                 if (ext == ".lnk")
                 {
-                    dynamic sh = Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell"));
-                    dynamic l = sh.CreateShortcut(p);
-                    string ico = Environment.ExpandEnvironmentVariables((string)l.IconLocation ?? "");
-                    string t = (string)l.TargetPath;
+                    ReadLink(p, out var t, out var icon);
+                    string ico = Environment.ExpandEnvironmentVariables(icon ?? "");
                     if (!string.IsNullOrEmpty(ico))
                     {
                         var ip = ico.Split(',')[0].Trim();
@@ -250,7 +323,6 @@ namespace ArcDock
         }
     }
 
-    // ---------- Десктоп: местене към/от "склад" ----------
     public static class Desktop
     {
         static string U => Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
@@ -259,6 +331,26 @@ namespace ArcDock
         static bool Same(string a, string b) =>
             !string.IsNullOrEmpty(a) && !string.IsNullOrEmpty(b) &&
             string.Equals(Path.GetFullPath(a).TrimEnd('\\'), Path.GetFullPath(b).TrimEnd('\\'), StringComparison.OrdinalIgnoreCase);
+
+        public static bool Hide(string path)
+        {
+            try
+            {
+                File.SetAttributes(path, File.GetAttributes(path) | FileAttributes.Hidden | FileAttributes.System);
+                return true;
+            }
+            catch { return false; }
+        }
+
+        public static bool Show(string path)
+        {
+            try
+            {
+                File.SetAttributes(path, File.GetAttributes(path) & ~(FileAttributes.Hidden | FileAttributes.System));
+                return true;
+            }
+            catch { return false; }
+        }
 
         public static bool IsOnDesktop(string p)
         {
@@ -292,7 +384,6 @@ namespace ArcDock
         }
     }
 
-    // ---------- Постери: Steam локално -> търсене по име в Steam -> сваляне от CDN ----------
     public static class PosterService
     {
         static readonly HttpClient http = CreateClient();
@@ -347,7 +438,6 @@ namespace ArcDock
             return null;
         }
 
-        // Търси локално в Steam: librarycache (вкл. всички подпапки) и потребителските "grid" постери
         static string LocalFor(string id)
         {
             var sp = SteamPath();
@@ -381,7 +471,6 @@ namespace ArcDock
             return null;
         }
 
-        // Почиства името на пряк път за търсене
         static IEnumerable<string> Candidates(DockItem it)
         {
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -407,7 +496,7 @@ namespace ArcDock
             var json = await http.GetStringAsync(url);
             using var doc = JsonDocument.Parse(json);
             if (doc.RootElement.TryGetProperty("items", out var items) && items.GetArrayLength() > 0)
-                return items[0].GetProperty("id").GetInt32().ToString();   // първия резултат
+                return items[0].GetProperty("id").GetInt32().ToString();
             return null;
         }
 
@@ -427,7 +516,6 @@ namespace ArcDock
 
         static async Task<bool> Download(string id, string dst)
         {
-            // 1) класическите адреси на CDN
             foreach (var u in new[] {
                 $"https://cdn.cloudflare.steamstatic.com/steam/apps/{id}/library_600x900_2x.jpg",
                 $"https://cdn.cloudflare.steamstatic.com/steam/apps/{id}/library_600x900.jpg",
@@ -435,7 +523,6 @@ namespace ArcDock
                 $"https://cdn.akamai.steamstatic.com/steam/apps/{id}/library_600x900.jpg" })
                 if (await TryUrl(u, dst)) return true;
 
-            // 2) по-новите игри имат хеширани пътища - взимаме ги от Steam Store API
             try
             {
                 var input = "{\"ids\":[{\"appid\":" + id + "}],\"context\":{\"language\":\"english\",\"country_code\":\"US\"},\"data_request\":{\"include_assets\":true}}";
@@ -456,7 +543,7 @@ namespace ArcDock
             return false;
         }
 
-        public static async Task<bool> ResolveAsync(DockItem it, bool online)
+        public static async Task<bool> ResolveAsync(DockItem it)
         {
             try
             {
@@ -465,8 +552,7 @@ namespace ArcDock
                 var ids = new List<string>();
                 if (id != null) ids.Add(id);
 
-                if (online)
-                    foreach (var cand in Candidates(it))
+                foreach (var cand in Candidates(it))
                     {
                         try
                         {
@@ -487,11 +573,8 @@ namespace ArcDock
                         it.PosterPath = dst; it.SteamAppId = cur;
                         return true;
                     }
-                    if (online)
-                    {
-                        var dst = Path.Combine(Dir, cur + ".jpg");
-                        if (await Download(cur, dst)) { it.PosterPath = dst; it.SteamAppId = cur; return true; }
-                    }
+                    var jpg = Path.Combine(Dir, cur + ".jpg");
+                    if (await Download(cur, jpg)) { it.PosterPath = jpg; it.SteamAppId = cur; return true; }
                 }
             }
             catch { }
@@ -499,20 +582,18 @@ namespace ArcDock
         }
     }
 
-    // ---------- Системни икони (Този компютър, Кошче...) ----------
     public static class ShellItems
     {
-        public static readonly (string Guid, string Title)[] Known =
+        public static readonly (string Guid, string Bg, string En)[] Known =
         {
-            ("{20D04FE0-3AEA-1069-A2D8-08002B30309D}", "Този компютър"),
-            ("{645FF040-5081-101B-9F08-00AA002F954E}", "Кошче"),
-            ("{5399E694-6CE5-4D6C-8FCE-1D8870FDCBA0}", "Контролен панел"),
-            ("{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}", "Мрежа"),
-            ("{59031A47-3F72-44A7-89C5-5595FE6B30EE}", "Потребителски файлове"),
+            ("{20D04FE0-3AEA-1069-A2D8-08002B30309D}", "Този компютър", "This PC"),
+            ("{645FF040-5081-101B-9F08-00AA002F954E}", "Кошче", "Recycle Bin"),
+            ("{5399E694-6CE5-4D6C-8FCE-1D8870FDCBA0}", "Контролен панел", "Control Panel"),
+            ("{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}", "Мрежа", "Network"),
+            ("{59031A47-3F72-44A7-89C5-5595FE6B30EE}", "Потребителски файлове", "User files"),
         };
 
         const string Key = @"Software\Microsoft\Windows\CurrentVersion\Explorer\HideDesktopIcons\NewStartPanel";
-        static readonly Dictionary<string, string> titles = new Dictionary<string, string>();
 
         public static string GuidOf(string parse) =>
             parse != null && parse.StartsWith("::{") && parse.EndsWith("}") ? parse.Substring(2) : null;
@@ -522,10 +603,8 @@ namespace ArcDock
 
         public static string Title(string guid)
         {
-            if (titles.TryGetValue(guid, out var t)) return t;
-            t = ShellDrop.DisplayName("::" + guid) ?? Known.First(k => k.Guid == guid).Title;
-            titles[guid] = t;
-            return t;
+            var k = Known.First(x => x.Guid.Equals(guid, StringComparison.OrdinalIgnoreCase));
+            return Loc.T(k.Bg, k.En);
         }
 
         public static bool IsHiddenOnDesktop(string guid)
@@ -546,7 +625,6 @@ namespace ArcDock
         }
     }
 
-    // ---------- Пускане на виртуални елементи (без файлов път) ----------
     public static class ShellDrop
     {
         [ComImport, Guid("43826d1e-e718-42ee-bc55-a1e261c37bfe"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
@@ -563,26 +641,10 @@ namespace ArcDock
         [DllImport("shell32.dll")] static extern void ILFree(IntPtr pidl);
         [DllImport("shell32.dll", PreserveSig = false)]
         static extern void SHCreateItemFromIDList(IntPtr pidl, ref Guid riid, [MarshalAs(UnmanagedType.Interface)] out IShellItem ppv);
-        [DllImport("shell32.dll", CharSet = CharSet.Unicode, PreserveSig = false, EntryPoint = "SHCreateItemFromParsingName")]
-        static extern void SHCreateItemFromParsingNameItem(string path, IntPtr pbc, ref Guid riid, [MarshalAs(UnmanagedType.Interface)] out IShellItem ppv);
-
         static readonly Guid IID_IShellItem = new Guid("43826d1e-e718-42ee-bc55-a1e261c37bfe");
-
-        public static string DisplayName(string parsing)
-        {
-            try
-            {
-                var iid = IID_IShellItem;
-                SHCreateItemFromParsingNameItem(parsing, IntPtr.Zero, ref iid, out var it);
-                it.GetDisplayName(0, out var n);
-                return n;
-            }
-            catch { return null; }
-        }
 
         public static bool Has(IDataObject d) => d.GetDataPresent("Shell IDList Array");
 
-        // Чете виртуалните елементи от влаченето (напр. "Този компютър" от десктопа)
         public static List<(string Parse, string Name)> Read(IDataObject d)
         {
             var res = new List<(string, string)>();
@@ -611,7 +673,7 @@ namespace ArcDock
                     {
                         var iid = IID_IShellItem;
                         SHCreateItemFromIDList(abs, ref iid, out var it);
-                        it.GetDisplayName(0x80028000 /* DESKTOPABSOLUTEPARSING */, out var parse);
+                        it.GetDisplayName(0x80028000, out var parse);
                         it.GetDisplayName(0, out var name);
                         if (!string.IsNullOrEmpty(parse)) res.Add((parse, name));
                     }

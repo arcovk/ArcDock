@@ -6,6 +6,7 @@ using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
@@ -17,15 +18,15 @@ using Microsoft.Win32;
 
 namespace ArcDock
 {
-    sealed class Cell { public DockItem It; public double X, Y, W, H; public int Col, Row; }
+    sealed class Cell { public DockItem It; public double X, Y, W, H; }
     sealed class LayoutResult { public List<Cell> Cells = new List<Cell>(); public double Cw, Ch; }
 
     public class DockWindow : Window
     {
         const double LabelW = 360, Gap = 8, ZoneMargin = 14;
-        const double Tau = 0.050;         // плавност/скорост на анимацията (по-малко = по-бързо)
+        const double Tau = 0.050;
 
-        static readonly Brush Hit = MakeHit();   // почти невидим (alpha=1) - хваща мишката върху прозрачния фон
+        static readonly Brush Hit = MakeHit();
         static Brush MakeHit() { var b = new SolidColorBrush(Color.FromArgb(1, 0, 0, 0)); b.Freeze(); return b; }
 
         readonly DockConfig cfg;
@@ -33,26 +34,32 @@ namespace ArcDock
         readonly Canvas root = new Canvas();
         readonly Dictionary<DockItem, Grid> hosts = new Dictionary<DockItem, Grid>();
         readonly List<Grid> hostList = new List<Grid>();
-        static readonly Dictionary<string, BitmapImage> bmpCache = new Dictionary<string, BitmapImage>();
+        static readonly Dictionary<string, (string Key, BitmapImage Bmp)> bmpCache = new Dictionary<string, (string, BitmapImage)>();
 
-        // геометрия
         List<Cell> cells = new List<Cell>();
         double[] cur = new double[0];
-        double curOx, curOy, gapPx = Gap;
+        double zoomX = 1, zoomY = 1;
+        static readonly IEasingFunction posterEase = MakeEase();
+
+        static IEasingFunction MakeEase()
+        {
+            var e = new CubicEase { EasingMode = EasingMode.EaseOut };
+            e.Freeze();
+            return e;
+        }
+        double curOx, curOy;
         Rect zoneRect;
         bool topMode;
 
-        // анимация
         bool looping;
         TimeSpan lastT = TimeSpan.Zero;
         int hoverIdx = -1;
-        Grid labelHost;      // контейнер с фиксиран размер - подравняването е негова работа, не мерене
+        Grid labelHost;
         Border label;
         TextBlock labelText;
         double contentW, contentH;
         const double LabelH = 48;
 
-        // влачене
         FrameworkElement pressed;
         DockItem dragItem;
         Point dragStart;
@@ -62,7 +69,7 @@ namespace ArcDock
         DragGhost ghost;
 
         bool Posters => cfg.Type == "Posters";
-        bool LabelsOn => !Posters && cfg.ShowLabels;   // надписи само при дока за програми
+        bool LabelsOn => !Posters && cfg.ShowLabels;
         bool Horizontal => cfg.Layout == "Horizontal";
 
         public DockWindow(DockConfig c, AppController a)
@@ -74,7 +81,6 @@ namespace ArcDock
             Background = Brushes.Transparent;
             ShowInTaskbar = false;
             ResizeMode = ResizeMode.NoResize;
-            Topmost = false;
             WindowStartupLocation = WindowStartupLocation.Manual;
             UseLayoutRounding = true;
 
@@ -88,13 +94,13 @@ namespace ArcDock
             root.DragOver += OnDragOver;
             root.Drop += OnDrop;
             Content = root;
+            Loaded += (s, e) => { if (Math.Abs(Dpi - builtDpi) > 0.01) Rebuild(); };
 
             topMode = DesktopWatcher.Shown;
             DesktopWatcher.Changed += OnDesktopShown;
             Closed += (s, e) => { StopLoop(); DesktopWatcher.Changed -= OnDesktopShown; };
         }
 
-        // ---------- Залепен за десктопа; при Win+D се вдига над него ----------
         [StructLayout(LayoutKind.Sequential)]
         struct WINDOWPOS { public IntPtr hwnd, hwndInsertAfter; public int x, y, cx, cy; public uint flags; }
         [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint f);
@@ -102,7 +108,7 @@ namespace ArcDock
         [DllImport("user32.dll")] static extern int SetWindowLong(IntPtr h, int i, int v);
         static readonly IntPtr HWND_BOTTOM = new IntPtr(1);
         static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
-        bool applyingZ;   // true докато ние самите задаваме реда (иначе кукичката го променя)
+        bool applyingZ;
 
         void SetZ(bool top)
         {
@@ -117,17 +123,17 @@ namespace ArcDock
         {
             base.OnSourceInitialized(e);
             var h = new WindowInteropHelper(this).Handle;
-            SetWindowLong(h, -20, GetWindowLong(h, -20) | 0x80);   // TOOLWINDOW: без Alt+Tab
+            SetWindowLong(h, -20, GetWindowLong(h, -20) | 0x80);
             HwndSource.FromHwnd(h).AddHook(WndProc);
             SetZ(topMode);
         }
 
         IntPtr WndProc(IntPtr hwnd, int msg, IntPtr w, IntPtr l, ref bool handled)
         {
-            if (msg == 0x0046 && !applyingZ) // WM_WINDOWPOSCHANGING
+            if (msg == 0x0046 && !applyingZ)
             {
                 var p = Marshal.PtrToStructure<WINDOWPOS>(l);
-                if (topMode) p.flags |= 0x0004u;   // NOZORDER: не се вдигаме над менюто и другите изскачащи прозорци
+                if (topMode) p.flags |= 0x0004u;
                 else { p.hwndInsertAfter = HWND_BOTTOM; p.flags &= ~0x0004u; }
                 Marshal.StructureToPtr(p, l, false);
             }
@@ -140,8 +146,26 @@ namespace ArcDock
             SetZ(shown);
         }
 
-        // ---------- Подредба ----------
         double Zoom() => Posters ? 1.15 : 1.45;
+
+        static readonly int[] posterBuckets = { 160, 240, 320, 400, 520, 640, 800 };
+        double builtDpi;
+
+        double Dpi => VisualTreeHelper.GetDpi(this).DpiScaleX;
+        double IconPixels() => cfg.IconSize * Zoom() * Dpi;
+
+        int PosterPixels()
+        {
+            double need = cfg.PosterWidth * Zoom() * Dpi;
+            foreach (var b in posterBuckets) if (need <= b) return b;
+            return posterBuckets[posterBuckets.Length - 1];
+        }
+
+        protected override void OnDpiChanged(DpiScale oldDpi, DpiScale newDpi)
+        {
+            base.OnDpiChanged(oldDpi, newDpi);
+            if (Math.Abs(newDpi.DpiScaleX - builtDpi) > 0.01) Rebuild();
+        }
 
         List<DockItem> Visible(IEnumerable<DockItem> items) =>
             items.Where(i => !Posters || !i.IsSeparator).ToList();
@@ -152,7 +176,7 @@ namespace ArcDock
             bool po = Posters;
             double S = po ? cfg.PosterWidth : cfg.IconSize;
             double H = po ? S * 1.5 : S;
-            double gap = po ? 16 : Gap;
+            double gap = po ? Math.Max(16, Math.Ceiling(0.12 * S)) : Gap;
             double sep = Math.Max(2, cfg.SeparatorSize);
             int n = items.Count;
 
@@ -166,30 +190,30 @@ namespace ArcDock
                 {
                     int rr = hz ? i % lines : i / lines;
                     int cc = hz ? i / lines : i % lines;
-                    r.Cells.Add(new Cell { It = items[i], X = cc * (S + gap), Y = rr * (H + gap), W = S, H = H, Col = cc, Row = rr });
+                    r.Cells.Add(new Cell { It = items[i], X = cc * (S + gap), Y = rr * (H + gap), W = S, H = H });
                 }
                 r.Cw = cols * S + (cols - 1) * gap;
                 r.Ch = rows * H + (rows - 1) * gap;
             }
             else if (Horizontal)
             {
-                double x = 0; int i = 0;
+                double x = 0;
                 foreach (var it in items)
                 {
                     double w = it.IsSeparator ? sep : S;
-                    r.Cells.Add(new Cell { It = it, X = x, Y = 0, W = w, H = S, Col = i, Row = 0 });
-                    x += w + gap; i++;
+                    r.Cells.Add(new Cell { It = it, X = x, Y = 0, W = w, H = S });
+                    x += w + gap;
                 }
                 r.Cw = Math.Max(x - gap, S); r.Ch = S;
             }
             else
             {
-                double y = 0; int i = 0;
+                double y = 0;
                 foreach (var it in items)
                 {
                     double h = it.IsSeparator ? sep : S;
-                    r.Cells.Add(new Cell { It = it, X = 0, Y = y, W = S, H = h, Col = 0, Row = i });
-                    y += h + gap; i++;
+                    r.Cells.Add(new Cell { It = it, X = 0, Y = y, W = S, H = h });
+                    y += h + gap;
                 }
                 r.Cw = S; r.Ch = Math.Max(y - gap, S);
             }
@@ -198,25 +222,24 @@ namespace ArcDock
             return r;
         }
 
-        // ---------- Изграждане на дока ----------
         public void Rebuild()
         {
             StopLoop();
             hoverIdx = -1;
+            builtDpi = Dpi;
+            ComputeZoomScale();
             root.Children.Clear();
             hosts.Clear(); hostList.Clear();
 
             bool po = Posters;
             double S = po ? cfg.PosterWidth : cfg.IconSize;
             double zoom = Zoom();
-            gapPx = po ? 16 : Gap;
             var lr = Compute(Visible(cfg.Items));
             cells = lr.Cells;
             double cw = lr.Cw, ch = lr.Ch;
             contentW = cw; contentH = ch;
             cur = Enumerable.Repeat(1.0, cells.Count).ToArray();
 
-            // полета: място за увеличението и сянката (прозрачно и "прозрачно за клик")
             double cellW = S, cellH = po ? S * 1.5 : S;
             double shadow = po ? 36 : 14;
             double g = zoom - 1;
@@ -234,24 +257,23 @@ namespace ArcDock
             root.Width = Width; root.Height = Height;
             zoneRect = new Rect(curOx - ZoneMargin, curOy - ZoneMargin, cw + 2 * ZoneMargin, ch + 2 * ZoneMargin);
 
-            // зона за влачене на дока и пускане на файлове
             var zone = new Border
             {
                 Width = zoneRect.Width, Height = zoneRect.Height,
-                Background = Hit, CornerRadius = new CornerRadius(16),
-                ContextMenu = BuildMenu(null)
+                Background = Hit, CornerRadius = new CornerRadius(16)
             };
             if (cells.Count == 0)
             {
                 zone.BorderThickness = new Thickness(2);
                 zone.SetResourceReference(Border.BorderBrushProperty, "Accent");
-                var hint = UI.T("Пусни файлове тук\nили десен бутон за меню", 14);
+                var hint = UI.T(Loc.T("Пусни файлове тук\nили десен бутон за меню", "Drop files here\nor right-click for the menu"), 14);
                 hint.TextAlignment = TextAlignment.Center;
                 hint.VerticalAlignment = VerticalAlignment.Center;
                 hint.HorizontalAlignment = HorizontalAlignment.Center;
                 zone.Child = hint;
             }
             zone.MouseLeftButtonDown += (s, e) => BeginMove();
+            zone.MouseRightButtonUp += (s, e) => { OpenMenu(null); e.Handled = true; };
             Canvas.SetLeft(zone, zoneRect.X); Canvas.SetTop(zone, zoneRect.Y);
             root.Children.Add(zone);
 
@@ -264,7 +286,7 @@ namespace ArcDock
                 else if (po) el = MakePoster(c.It, c.W, c.H);
                 else
                 {
-                    var img = new Image { Source = IconLoader.Get(c.It.Path), Stretch = Stretch.Uniform };
+                    var img = new Image { Source = IconLoader.Get(c.It.Path, IconPixels()), Stretch = Stretch.Uniform };
                     RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.HighQuality);
                     el = img;
                 }
@@ -272,27 +294,29 @@ namespace ArcDock
                 var host = new Grid
                 {
                     Width = c.W, Height = c.H, Background = Hit,
-                    RenderTransformOrigin = new Point(0.5, 0.5),
-                    RenderTransform = new ScaleTransform(1, 1),
-                    ContextMenu = BuildMenu(c.It),
                     Cursor = c.It.IsSeparator ? Cursors.SizeAll : Cursors.Hand
                 };
+                host.RenderTransformOrigin = new Point(0.5, 0.5);
+                host.RenderTransform = new ScaleTransform(1, 1);
                 host.Children.Add(el);
                 Canvas.SetLeft(host, curOx + c.X); Canvas.SetTop(host, curOy + c.Y);
+                if (po) AlignPoster(host, c);
                 Panel.SetZIndex(host, 1 + i);
                 hosts[c.It] = host;
                 hostList.Add(host);
+                host.MouseRightButtonUp += (s, e) => { OpenMenu(c.It); e.Handled = true; };
 
                 host.MouseEnter += (s, e) =>
                 {
                     if (dragging || pressed != null || c.It.IsSeparator) return;
+                    Memory.Touch();
                     hoverIdx = idx;
                     ShowLabel(idx);
-                    StartLoop();
+                    if (Posters) HoverPoster(idx, true); else StartLoop();
                 };
                 host.MouseLeave += (s, e) =>
                 {
-                    if (hoverIdx == idx) { hoverIdx = -1; HideLabel(); StartLoop(); }
+                    if (hoverIdx == idx) { hoverIdx = -1; HideLabel(); if (Posters) HoverPoster(idx, false); else StartLoop(); }
                 };
                 host.MouseLeftButtonDown += (s, e) =>
                 {
@@ -314,13 +338,12 @@ namespace ArcDock
                     pressed = null;
                     host.ReleaseMouseCapture();
                     if (dragging) EndDrag(e.GetPosition(root));
-                    else if (!c.It.IsSeparator) Launcher.Run(c.It);   // кратък клик = старт
+                    else if (!c.It.IsSeparator) Launcher.Run(c.It);
                 };
                 host.LostMouseCapture += (s, e) => { if (dragging && pressed == host) CancelDrag(); };
                 root.Children.Add(host);
             }
 
-            // надпис: по подразбиране без рамка (само текст със сянка); по избор с фон и рамка
             labelText = new TextBlock
             {
                 FontSize = 19, FontWeight = FontWeights.SemiBold,
@@ -343,7 +366,7 @@ namespace ArcDock
                 label.Padding = new Thickness(2);
                 label.Effect = new DropShadowEffect { BlurRadius = 8, ShadowDepth = 1, Opacity = 1, Color = Colors.Black };
             }
-            // подравняване вътре в контейнера: хоризонтален док - по средата на иконата; вертикален - залепен към дока
+
             if (Horizontal)
             {
                 label.HorizontalAlignment = HorizontalAlignment.Center;
@@ -360,7 +383,6 @@ namespace ArcDock
             root.Children.Add(labelHost);
         }
 
-        // Постер: сянката е отделен слой (кеширана), за да не се размазва самият постер при увеличение
         FrameworkElement MakePoster(DockItem it, double w, double h)
         {
             double rad = Math.Max(8, w * 0.07);
@@ -371,9 +393,9 @@ namespace ArcDock
                 Effect = new DropShadowEffect { BlurRadius = 18, ShadowDepth = 5, Opacity = 0.55, Color = Colors.Black },
                 CacheMode = new BitmapCache()
             };
-            var pic = new Border { CornerRadius = new CornerRadius(rad), SnapsToDevicePixels = true };
+            var pic = new Border { CornerRadius = new CornerRadius(rad), SnapsToDevicePixels = true, CacheMode = new BitmapCache(Zoom() * Dpi) };
             RenderOptions.SetBitmapScalingMode(pic, BitmapScalingMode.HighQuality);
-            var bmp = LoadBmp(it.PosterPath);
+            var bmp = LoadBmp(it.PosterPath, PosterPixels());
             if (bmp != null) pic.Background = new ImageBrush(bmp) { Stretch = Stretch.UniformToFill };
             else
             {
@@ -389,27 +411,37 @@ namespace ArcDock
             return g;
         }
 
-        static BitmapImage LoadBmp(string p)
+        static int NaturalWidth(string p)
+        {
+            try
+            {
+                using var fs = File.OpenRead(p);
+                return BitmapFrame.Create(fs, BitmapCreateOptions.DelayCreation, BitmapCacheOption.None).PixelWidth;
+            }
+            catch { return int.MaxValue; }
+        }
+
+        static BitmapImage LoadBmp(string p, int decodeWidth)
         {
             if (string.IsNullOrEmpty(p) || !File.Exists(p)) return null;
             try
             {
-                string key = p + "|" + File.GetLastWriteTimeUtc(p).Ticks;
-                if (bmpCache.TryGetValue(key, out var cached)) return cached;
+                string key = decodeWidth + "|" + File.GetLastWriteTimeUtc(p).Ticks;
+                if (bmpCache.TryGetValue(p, out var hit) && hit.Key == key) return hit.Bmp;
                 var b = new BitmapImage();
                 b.BeginInit();
                 b.CacheOption = BitmapCacheOption.OnLoad;
                 b.CreateOptions = BitmapCreateOptions.IgnoreImageCache;
+                b.DecodePixelWidth = Math.Min(decodeWidth, NaturalWidth(p));
                 b.UriSource = new Uri(p);
                 b.EndInit();
                 b.Freeze();
-                bmpCache[key] = b;
+                bmpCache[p] = (key, b);
                 return b;
             }
             catch { return null; }
         }
 
-        // ---------- Вълна: посоченият елемент расте, съседите леко се отместват като вълна ----------
         void StartLoop()
         {
             if (looping || cells.Count == 0) return;
@@ -428,7 +460,7 @@ namespace ArcDock
         {
             var rt = ((RenderingEventArgs)e).RenderingTime;
             double dt = lastT == TimeSpan.Zero ? 0.016 : (rt - lastT).TotalSeconds;
-            if (dt <= 0) return;                 // повторно събитие за същия кадър
+            if (dt <= 0) return;
             lastT = rt;
             double k = 1 - Math.Exp(-Math.Min(dt, 0.05) / Tau);
 
@@ -440,32 +472,72 @@ namespace ArcDock
                 else cur[i] = target;
             }
             Place();
-            if (!moving) StopLoop();             // в покой не харчим нищо
+            if (!moving) StopLoop();
+        }
+
+        void AlignPoster(Grid h, Cell c)
+        {
+            double dpi = Dpi;
+            h.Width = Math.Round(c.W * dpi) / dpi;
+            h.Height = Math.Round(c.H * dpi) / dpi;
+            Canvas.SetLeft(h, Math.Round((curOx + c.X) * dpi) / dpi);
+            Canvas.SetTop(h, Math.Round((curOy + c.Y) * dpi) / dpi);
+        }
+
+        void ComputeZoomScale()
+        {
+            zoomX = zoomY = Zoom();
+            if (!Posters) return;
+            double dpi = Dpi, g = Zoom() - 1;
+            double w0 = Math.Round(cfg.PosterWidth * dpi), h0 = Math.Round(cfg.PosterWidth * 1.5 * dpi);
+            zoomX = 1 + 2 * Math.Round(g * w0 / 2) / w0;
+            zoomY = 1 + 2 * Math.Round(g * h0 / 2) / h0;
         }
 
         void Place()
         {
             for (int i = 0; i < hostList.Count; i++)
             {
+                double s = cur[i];
                 var st = (ScaleTransform)hostList[i].RenderTransform;
-                st.ScaleX = cur[i]; st.ScaleY = cur[i];
-                Panel.SetZIndex(hostList[i], 1 + (int)((cur[i] - 1) * 1000));
+                st.ScaleX = s; st.ScaleY = s;
+                Panel.SetZIndex(hostList[i], i == hoverIdx ? 2000 : s > 1.0001 ? 500 + i : 1 + i);
             }
         }
 
-        // ---------- Надпис ----------
-        // Надписът стои на фиксирано място спрямо дока (не следи анимираната иконка), затова не "бяга"
+        void HoverPoster(int i, bool on)
+        {
+            var h = hostList[i];
+            var st = (ScaleTransform)h.RenderTransform;
+            var dur = TimeSpan.FromMilliseconds(190);
+            var ax = new DoubleAnimation(on ? zoomX : 1, dur) { EasingFunction = posterEase };
+            var ay = new DoubleAnimation(on ? zoomY : 1, dur) { EasingFunction = posterEase };
+            st.BeginAnimation(ScaleTransform.ScaleXProperty, ax);
+            st.BeginAnimation(ScaleTransform.ScaleYProperty, ay);
+        }
+
+        void ResetPosters()
+        {
+            if (!Posters) return;
+            foreach (var h in hostList)
+            {
+                var st = (ScaleTransform)h.RenderTransform;
+                st.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+                st.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+            }
+        }
+
         void ShowLabel(int i)
         {
             if (!LabelsOn) return;
             labelText.Text = cells[i].It.Name;
             var c = cells[i];
             double cx = curOx + c.X + c.W / 2, cy = curOy + c.Y + c.H / 2;
-            double grow = (Zoom() - 1) * cfg.IconSize / 2;     // докъде стига уголемената икона
+            double grow = (Zoom() - 1) * cfg.IconSize / 2;
             double left, top;
             if (Horizontal)
             {
-                left = cx - LabelW / 2;                                              // точно по средата на иконата
+                left = cx - LabelW / 2;
                 top = cfg.LabelTop ? curOy - grow - 8 - LabelH : curOy + contentH + grow + 8;
             }
             else
@@ -486,7 +558,6 @@ namespace ArcDock
             el.BeginAnimation(p, new DoubleAnimation(to, TimeSpan.FromMilliseconds(150)) { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } });
         }
 
-        // ---------- Влачене на самия док (Ctrl+влачене или от празното място) ----------
         void BeginMove()
         {
             if (cfg.Locked) return;
@@ -495,14 +566,15 @@ namespace ArcDock
             app.Save();
         }
 
-        // ---------- Пренареждане и изваждане чрез влачене ----------
         void StartDrag(Grid host, int idx, Point p)
         {
+            Memory.Touch();
             dragging = true;
             hoverIdx = -1; HideLabel();
-            // връщаме всичко в покой преди влаченето
+
             for (int i = 0; i < cur.Length; i++) cur[i] = 1;
             StopLoop();
+            ResetPosters();
             Place();
 
             host.Opacity = 0.25;
@@ -515,7 +587,7 @@ namespace ArcDock
             {
                 FrameworkElement g = Posters
                     ? MakePoster(c.It, c.W * 1.08, c.H * 1.08)
-                    : new Image { Source = IconLoader.Get(c.It.Path), Width = c.W * 1.1, Height = c.H * 1.1 };
+                    : new Image { Source = IconLoader.Get(c.It.Path, IconPixels()), Width = c.W * 1.1, Height = c.H * 1.1 };
                 ghost = new DragGhost(g, g.Width, g.Height);
                 ghost.Show();
                 MoveGhost(p);
@@ -538,7 +610,6 @@ namespace ArcDock
             if (ghost != null) ghost.Opacity = inside ? 1 : 0.7;
             if (!inside) return;
 
-            // най-близкият "слот" спрямо оригиналното подреждане
             var slots = Compute(dragBase).Cells;
             int best = -1; double bd = double.MaxValue;
             for (int i = 0; i < slots.Count; i++)
@@ -552,11 +623,11 @@ namespace ArcDock
             dragIdx = best;
 
             var order = new List<DockItem>(dragBase);
-            if (Posters)   // постерите си разменят местата
+            if (Posters)
             {
                 var tmp = order[dragOrigIdx]; order[dragOrigIdx] = order[best]; order[best] = tmp;
             }
-            else           // иконите се вмъкват на новото място
+            else
             {
                 order.RemoveAt(dragOrigIdx); order.Insert(best, dragItem);
             }
@@ -598,7 +669,6 @@ namespace ArcDock
             }
             else if (Native.IsDesktopAt((int)sp.X, (int)sp.Y, new WindowInteropHelper(this).Handle))
             {
-                // пуснат върху десктопа -> маха се от дока (и се връща на мястото си, ако е бил взет от десктопа)
                 app.RemoveItem(cfg, it);
             }
             app.Save();
@@ -612,7 +682,6 @@ namespace ArcDock
             Rebuild();
         }
 
-        // ---------- Drag & drop на файлове отвън ----------
         void OnDragOver(object s, DragEventArgs e)
         {
             bool ok = e.Data.GetDataPresent(DataFormats.FileDrop) || ShellDrop.Has(e.Data);
@@ -625,7 +694,7 @@ namespace ArcDock
             string[] files = null;
             List<(string Parse, string Name)> shell = null;
             if (e.Data.GetDataPresent(DataFormats.FileDrop)) files = (string[])e.Data.GetData(DataFormats.FileDrop);
-            else if (ShellDrop.Has(e.Data)) shell = ShellDrop.Read(e.Data);   // трябва да се прочете още тук
+            else if (ShellDrop.Has(e.Data)) shell = ShellDrop.Read(e.Data);
             e.Handled = true;
             Dispatcher.BeginInvoke(new Action(() =>
             {
@@ -634,12 +703,11 @@ namespace ArcDock
             }), DispatcherPriority.Background);
         }
 
-        // Системни икони: от десктопа (скриват се оттам) или от менюто
         void AddShell(IEnumerable<(string Parse, string Name)> items, bool hide)
         {
             foreach (var (parse, name) in items)
             {
-                if (parse.Length > 1 && parse[1] == ':' && parse[0] != ':') { AddPaths(new[] { parse }); continue; }   // обикновен файл
+                if (parse.Length > 1 && parse[1] == ':' && parse[0] != ':') { AddPaths(new[] { parse }); continue; }
                 app.AddShellItem(cfg, parse, name, hide);
             }
             Rebuild();
@@ -647,46 +715,41 @@ namespace ArcDock
 
         void AddPaths(IEnumerable<string> paths)
         {
-            var added = new List<DockItem>();
-            foreach (var p in paths) added.Add(app.AddPath(cfg, p));
+            var added = paths.Select(p => app.AddPath(cfg, p)).ToList();
             Rebuild();
-            if (Posters) foreach (var it in added) _ = ResolvePoster(it);
+            if (Posters) _ = ResolvePosters(added);
         }
 
         void SafeRebuild() { if (!dragging) Rebuild(); }
 
-        async Task ResolvePoster(DockItem it)
+        async Task ResolvePosters(IEnumerable<DockItem> items)
         {
-            await PosterService.ResolveAsync(it, app.Config.AllowOnline);
-            app.Save();
-            SafeRebuild();
-        }
-
-        // при стартиране: за игри без постер пробваме пак (локално, после по име)
-        public async void ResolveMissingPosters()
-        {
-            if (!Posters) return;
             bool changed = false;
-            foreach (var it in cfg.Items.Where(i => !i.IsSeparator && !i.Path.StartsWith("::{") && (string.IsNullOrEmpty(i.PosterPath) || !File.Exists(i.PosterPath))).ToList())
-                changed |= await PosterService.ResolveAsync(it, app.Config.AllowOnline);
+            foreach (var it in items.Where(i => !i.Path.StartsWith("::{")).ToList())
+                changed |= await PosterService.ResolveAsync(it);
             if (changed) { app.Save(); SafeRebuild(); }
         }
 
-        // ---------- Диалози ----------
+        public void ResolveMissingPosters()
+        {
+            if (!Posters) return;
+            _ = ResolvePosters(cfg.Items.Where(i => !i.IsSeparator && (string.IsNullOrEmpty(i.PosterPath) || !File.Exists(i.PosterPath))));
+        }
+
         void PickFiles()
         {
             var d = new OpenFileDialog
             {
                 Multiselect = true,
-                Title = Posters ? "Избери игри" : "Избери програми или файлове",
-                Filter = Posters ? "Игри (*.exe;*.lnk;*.url)|*.exe;*.lnk;*.url|Всички файлове|*.*" : "Всички файлове|*.*"
+                Title = Posters ? Loc.T("Избери игри", "Choose games") : Loc.T("Избери програми или файлове", "Choose programs or files"),
+                Filter = Posters ? Loc.T("Игри (*.exe;*.lnk;*.url)|*.exe;*.lnk;*.url|Всички файлове|*.*", "Games (*.exe;*.lnk;*.url)|*.exe;*.lnk;*.url|All files|*.*") : Loc.T("Всички файлове|*.*", "All files|*.*")
             };
             if (d.ShowDialog() == true) AddPaths(d.FileNames);
         }
 
         void PickPoster(DockItem it)
         {
-            var d = new OpenFileDialog { Title = "Избери постер", Filter = "Изображения|*.jpg;*.jpeg;*.png;*.webp;*.bmp" };
+            var d = new OpenFileDialog { Title = Loc.T("Избери постер", "Choose a poster"), Filter = Loc.T("Изображения|*.jpg;*.jpeg;*.png;*.webp;*.bmp", "Images|*.jpg;*.jpeg;*.png;*.webp;*.bmp") };
             if (d.ShowDialog() != true) return;
             try
             {
@@ -697,19 +760,27 @@ namespace ArcDock
                 app.Save();
                 Rebuild();
             }
-            catch (Exception ex) { MessageWindow.Info("Грешка", ex.Message); }
+            catch (Exception ex) { MessageWindow.Info(Loc.T("Грешка", "Error"), ex.Message); }
         }
 
         void RenameItem(DockItem it)
         {
-            var n = PromptWindow.Ask("Преименуване", it.Name);
+            var n = PromptWindow.Ask(Loc.T("Преименуване", "Rename"), it.Name);
             if (string.IsNullOrWhiteSpace(n)) return;
             it.Name = n.Trim();
             app.Save();
             Rebuild();
         }
 
-        // ---------- Контекстно меню ----------
+        void OpenMenu(DockItem it)
+        {
+            Memory.Touch();
+            var m = BuildMenu(it);
+            m.PlacementTarget = root;
+            m.Placement = PlacementMode.MousePoint;
+            m.IsOpen = true;
+        }
+
         ContextMenu BuildMenu(DockItem it)
         {
             var m = new ContextMenu();
@@ -717,35 +788,35 @@ namespace ArcDock
             {
                 if (!it.IsSeparator)
                 {
-                    m.Items.Add(UI.Mi("Преименувай…", () => RenameItem(it)));
+                    m.Items.Add(UI.Mi(Loc.T("Преименувай…", "Rename…"), () => RenameItem(it)));
                     if (Posters)
                     {
-                        m.Items.Add(UI.Mi("Смени постера…", () => PickPoster(it)));
-                        m.Items.Add(UI.Mi("Намери постера автоматично", () => { _ = ResolvePoster(it); }));
+                        m.Items.Add(UI.Mi(Loc.T("Смени постера…", "Change poster…"), () => PickPoster(it)));
+                        m.Items.Add(UI.Mi(Loc.T("Намери постера автоматично", "Find poster automatically"), () => { _ = ResolvePosters(new[] { it }); }));
                     }
                 }
-                // елементи от десктопа се връщат с влачене върху десктопа
+
                 if (it.OriginalPath == null && !it.HidDesktopIcon)
-                    m.Items.Add(UI.Mi("Премахни от дока", () => { app.RemoveItem(cfg, it); Rebuild(); }));
+                    m.Items.Add(UI.Mi(Loc.T("Премахни от дока", "Remove from dock"), () => { app.RemoveItem(cfg, it); Rebuild(); }));
                 m.Items.Add(new Separator());
             }
 
-            m.Items.Add(UI.Mi(Posters ? "Добави игра…" : "Добави икона / файл…", PickFiles));
+            m.Items.Add(UI.Mi(Posters ? Loc.T("Добави игра…", "Add game…") : Loc.T("Добави икона / файл…", "Add icon / file…"), PickFiles));
             if (!Posters)
             {
-                m.Items.Add(UI.Mi("Добави папка…", () =>
+                m.Items.Add(UI.Mi(Loc.T("Добави папка…", "Add folder…"), () =>
                 {
                     var f = new OpenFolderDialog();
                     if (f.ShowDialog() == true) AddPaths(new[] { f.FolderName });
                 }));
-                var sys = new MenuItem { Header = "Добави системна икона" };
+                var sys = new MenuItem { Header = Loc.T("Добави системна икона", "Add system icon") };
                 foreach (var k in ShellItems.Known)
                 {
                     var guid = k.Guid;
                     sys.Items.Add(UI.Mi(ShellItems.Title(guid), () => AddShell(new[] { ("::" + guid, ShellItems.Title(guid)) }, false)));
                 }
                 m.Items.Add(sys);
-                m.Items.Add(UI.Mi("Добави разделител", () =>
+                m.Items.Add(UI.Mi(Loc.T("Добави разделител", "Add separator"), () =>
                 {
                     cfg.Items.Add(new DockItem { IsSeparator = true, Name = "—" });
                     app.Save(); Rebuild();
@@ -753,20 +824,19 @@ namespace ArcDock
             }
             m.Items.Add(new Separator());
 
-            var orient = new MenuItem { Header = "Ориентация" };
-            orient.Items.Add(UI.Mi("Вертикална", () => { cfg.Layout = "Vertical"; app.Save(); Rebuild(); }, !Horizontal));
-            orient.Items.Add(UI.Mi("Хоризонтална", () => { cfg.Layout = "Horizontal"; app.Save(); Rebuild(); }, Horizontal));
+            var orient = new MenuItem { Header = Loc.T("Ориентация", "Orientation") };
+            orient.Items.Add(UI.Mi(Loc.T("Вертикална", "Vertical"), () => { cfg.Layout = "Vertical"; app.Save(); Rebuild(); }, !Horizontal));
+            orient.Items.Add(UI.Mi(Loc.T("Хоризонтална", "Horizontal"), () => { cfg.Layout = "Horizontal"; app.Save(); Rebuild(); }, Horizontal));
             m.Items.Add(orient);
-            m.Items.Add(UI.Mi("Настройки на дока…", () => app.OpenSettings(cfg)));
-            m.Items.Add(UI.Mi("Преименувай дока…", () => app.RenameDock(cfg)));
-            m.Items.Add(UI.Mi("Заключи дока", () => { cfg.Locked = !cfg.Locked; app.Save(); Rebuild(); }, cfg.Locked));
-            m.Items.Add(UI.Mi("Изтрий дока", () => app.DeleteDock(cfg)));
+            m.Items.Add(UI.Mi(Loc.T("Настройки на дока…", "Dock settings…"), () => app.OpenSettings(cfg)));
+            m.Items.Add(UI.Mi(Loc.T("Преименувай дока…", "Rename dock…"), () => app.RenameDock(cfg)));
+            m.Items.Add(UI.Mi(Loc.T("Заключи дока", "Lock dock"), () => { cfg.Locked = !cfg.Locked; app.Save(); Rebuild(); }, cfg.Locked));
+            m.Items.Add(UI.Mi(Loc.T("Изтрий дока", "Delete dock"), () => app.DeleteDock(cfg)));
             UI.KeepOnTop(m);
             return m;
         }
     }
 
-    // ---------- Прозрачен "призрак", който следва курсора при влачене ----------
     internal sealed class DragGhost : Window
     {
         [DllImport("user32.dll")] static extern int GetWindowLong(IntPtr h, int i);
@@ -792,7 +862,7 @@ namespace ArcDock
             SourceInitialized += (s, e) =>
             {
                 var hw = new WindowInteropHelper(this).Handle;
-                SetWindowLong(hw, -20, GetWindowLong(hw, -20) | 0x20 | 0x80 | 0x08000000); // click-through, tool, no-activate
+                SetWindowLong(hw, -20, GetWindowLong(hw, -20) | 0x20 | 0x80 | 0x08000000);
             };
         }
     }

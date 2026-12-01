@@ -1,7 +1,6 @@
 <ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
                     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
 
-    <!-- Стойности по подразбиране (тема Midnight). Themes.Apply() ги заменя в движение. -->
     <SolidColorBrush x:Key="Accent" Color="#5AA2FF"/>
     <SolidColorBrush x:Key="OnAccent" Color="#0B0D12"/>
     <SolidColorBrush x:Key="WinBg" Color="#1B1F2A"/>
@@ -15,7 +14,6 @@
 
     <FontFamily x:Key="UiFont">Segoe UI Variable Text, Segoe UI</FontFamily>
 
-    <!-- ===== Контекстно меню ===== -->
     <Style TargetType="ContextMenu">
         <Setter Property="OverridesDefaultStyle" Value="True"/>
         <Setter Property="SnapsToDevicePixels" Value="True"/>
@@ -98,7 +96,6 @@
         </Setter>
     </Style>
 
-    <!-- ===== Бутони ===== -->
     <Style TargetType="Button">
         <Setter Property="OverridesDefaultStyle" Value="True"/>
         <Setter Property="Foreground" Value="{DynamicResource Fg}"/>
@@ -152,7 +149,6 @@
         </Style.Triggers>
     </Style>
 
-    <!-- ===== Текстово поле ===== -->
     <Style TargetType="TextBox">
         <Setter Property="OverridesDefaultStyle" Value="True"/>
         <Setter Property="Foreground" Value="{DynamicResource Fg}"/>
@@ -182,7 +178,6 @@
         </Setter>
     </Style>
 
-    <!-- ===== Плъзгач ===== -->
     <Style TargetType="Slider">
         <Setter Property="OverridesDefaultStyle" Value="True"/>
         <Setter Property="Height" Value="26"/>
@@ -223,25 +218,6 @@
                             </Track.IncreaseRepeatButton>
                         </Track>
                     </Grid>
-                </ControlTemplate>
-            </Setter.Value>
-        </Setter>
-    </Style>
-
-    <!-- ===== Подсказка ===== -->
-    <Style TargetType="ToolTip">
-        <Setter Property="OverridesDefaultStyle" Value="True"/>
-        <Setter Property="Template">
-            <Setter.Value>
-                <ControlTemplate TargetType="ToolTip">
-                    <Border Margin="8" Padding="11,6" CornerRadius="8" BorderThickness="1"
-                            Background="{DynamicResource MenuBg}" BorderBrush="{DynamicResource Stroke}">
-                        <Border.Effect>
-                            <DropShadowEffect BlurRadius="12" ShadowDepth="2" Opacity="0.45"/>
-                        </Border.Effect>
-                        <ContentPresenter TextElement.Foreground="{DynamicResource Fg}" TextElement.FontSize="13"
-                                          TextElement.FontFamily="{StaticResource UiFont}"/>
-                    </Border>
                 </ControlTemplate>
             </Setter.Value>
         </Setter>
