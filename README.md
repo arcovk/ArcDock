@@ -8,7 +8,7 @@ A lightweight desktop dock and game poster launcher for Windows 10 and Windows 1
 
 - **English**
 - <details>
-  <summary><b>🇧🇬 Български</b></summary>
+  <summary><b>Български</b></summary>
   <br>
 
   ### ✨ Основни функции
