@@ -26,12 +26,34 @@ namespace ArcDock
             Themes.Apply(Config.Theme);
             DesktopWatcher.Start();
 
+            if (!Config.Initialized && Config.Docks.Count == 0)
+            {
+                Config.Docks.Add(new DockConfig
+                {
+                    Type = "Icons",
+                    Name = Loc.T("Програми 1", "Programs 1"),
+                    Layout = "Vertical",
+                    LaunchEffect = "Press",
+                    X = 80, Y = 100, Anchored = true
+                });
+                Config.Docks.Add(new DockConfig
+                {
+                    Type = "Posters",
+                    Name = Loc.T("Игри 1", "Games 1"),
+                    Layout = "Horizontal",
+                    LaunchEffect = "Neon",
+                    X = 280, Y = 100, Anchored = true
+                });
+                Config.Initialized = true;
+                Save();
+            }
+
             foreach (var d in Config.Docks.ToList()) Open(d);
             BuildTray();
             tray.ShowBalloonTip(3000, "ArcDock", Loc.T("Работи в System Tray. Кликни иконата за меню.", "Running in the system tray. Click the icon for the menu."), WF.ToolTipIcon.Info);
 
             var warmup = new DispatcherTimer { Interval = TimeSpan.FromSeconds(4) };
-            warmup.Tick += (s, e) => { warmup.Stop(); Memory.Trim(); };
+            warmup.Tick += (s, e) => { warmup.Stop(); if (DesktopWatcher.FullscreenMon == IntPtr.Zero) Memory.Trim(); };
             warmup.Start();
 
             var idle = new DispatcherTimer { Interval = TimeSpan.FromSeconds(15) };
@@ -57,8 +79,10 @@ namespace ArcDock
             var d = new DockConfig
             {
                 Type = type,
+                Layout = type == "Posters" ? "Horizontal" : "Vertical",
+                LaunchEffect = type == "Posters" ? "Neon" : "Press",
                 Name = (type == "Icons" ? Loc.T("Програми ", "Programs ") : Loc.T("Игри ", "Games ")) + n,
-                X = 100 + off, Y = 100 + off
+                X = 100 + off, Y = 100 + off, Anchored = true
             };
             Config.Docks.Add(d);
             Save();
@@ -67,6 +91,7 @@ namespace ArcDock
 
         public DockItem AddPath(DockConfig d, string p)
         {
+            IconLoader.Invalidate(p);
             bool dir = Directory.Exists(p);
             string baseName = dir ? Path.GetFileName(p.TrimEnd('\\')) : Path.GetFileNameWithoutExtension(p);
             var it = new DockItem { Name = baseName, SourceName = baseName, Path = p };
@@ -82,6 +107,7 @@ namespace ArcDock
 
         bool RestoreToDesktop(DockItem it)
         {
+            IconLoader.Invalidate(it.Path);
             if (it.HidDesktopIcon)
             {
                 var g = ShellItems.GuidOf(it.Path);
@@ -231,43 +257,43 @@ namespace ArcDock
         ContextMenu BuildTrayMenu()
         {
             var m = new ContextMenu();
-            m.Items.Add(UI.Mi(Loc.T("Създай нов док за програми и папки", "Create a new program & folder dock"), () => NewDock("Icons")));
-            m.Items.Add(UI.Mi(Loc.T("Създай нов гейминг док (постери)", "Create a new gaming dock (posters)"), () => NewDock("Posters")));
+            m.Items.Add(UI.Mi(Loc.T("Създай нов док за програми и папки", "Create a new program & folder dock"), () => NewDock("Icons"), false, "dock"));
+            m.Items.Add(UI.Mi(Loc.T("Създай нов гейминг док (постери)", "Create a new gaming dock (posters)"), () => NewDock("Posters"), false, "gamepad"));
             m.Items.Add(new Separator());
 
             foreach (var d in Config.Docks.ToList())
             {
-                var sub = new MenuItem { Header = d.Name };
-                sub.Items.Add(UI.Mi(Loc.T("Настройки…", "Settings…"), () => OpenSettings(d)));
-                sub.Items.Add(UI.Mi(Loc.T("Преименувай…", "Rename…"), () => RenameDock(d)));
-                sub.Items.Add(UI.Mi(Loc.T("Заключен", "Locked"), () => { d.Locked = !d.Locked; Save(); wins[d.Id].Rebuild(); }, d.Locked));
-                sub.Items.Add(UI.Mi(Loc.T("Върни на видимо място", "Move to a visible spot"), () => { d.X = 100; d.Y = 100; wins[d.Id].Left = 100; wins[d.Id].Top = 100; Save(); }));
+                var sub = UI.Sub(d.Name, d.Type == "Posters" ? "gamepad" : "dock");
+                sub.Items.Add(UI.Mi(Loc.T("Настройки…", "Settings…"), () => OpenSettings(d), false, "settings"));
+                sub.Items.Add(UI.Mi(Loc.T("Преименувай…", "Rename…"), () => RenameDock(d), false, "edit"));
+                sub.Items.Add(UI.Mi(Loc.T("Заключен", "Locked"), () => { d.Locked = !d.Locked; Save(); wins[d.Id].Rebuild(); }, d.Locked, d.Locked ? "lock" : "unlock"));
+                sub.Items.Add(UI.Mi(Loc.T("Върни на видимо място", "Move to a visible spot"), () => { d.X = 100; d.Y = 100; Save(); wins[d.Id].Rebuild(); }, false, "pin"));
                 m.Items.Add(sub);
             }
             if (Config.Docks.Count > 0) m.Items.Add(new Separator());
 
-            m.Items.Add(UI.Mi(Loc.T("Заключи всички докове", "Lock all docks"), () => LockAll(true)));
-            m.Items.Add(UI.Mi(Loc.T("Отключи всички докове", "Unlock all docks"), () => LockAll(false)));
+            m.Items.Add(UI.Mi(Loc.T("Заключи всички докове", "Lock all docks"), () => LockAll(true), false, "lock"));
+            m.Items.Add(UI.Mi(Loc.T("Отключи всички докове", "Unlock all docks"), () => LockAll(false), false, "unlock"));
 
-            m.Items.Add(UI.Mi(Loc.T("Върни всички икони на десктопа", "Return all icons to desktop"), ReturnAll));
+            m.Items.Add(UI.Mi(Loc.T("Върни всички икони на десктопа", "Return all icons to desktop"), ReturnAll, false, "remove"));
 
-            var theme = new MenuItem { Header = Loc.T("Цветова тема", "Color theme") };
+            var theme = UI.Sub(Loc.T("Цветова тема", "Color theme"), "palette");
             foreach (var t in Themes.All)
             {
                 var key = t.Key;
-                theme.Items.Add(UI.Mi(Themes.NameOf(t), () => { Config.Theme = key; Themes.Apply(key); Save(); }, Config.Theme == key));
+                theme.Items.Add(UI.Mi(Themes.NameOf(t), () => { Config.Theme = key; Themes.Apply(key); Save(); }, Config.Theme == key, null, UI.Swatch(t.Accent, 11)));
             }
             m.Items.Add(theme);
 
-            var lang = new MenuItem { Header = "Език / Language" };
-            lang.Items.Add(UI.Mi("Български", () => SetLanguage("bg"), Loc.Lang == "bg"));
-            lang.Items.Add(UI.Mi("English", () => SetLanguage("en"), Loc.Lang == "en"));
+            var lang = UI.Sub(Loc.T("Език", "Language"), "globe");
+            lang.Items.Add(UI.Mi("English", () => SetLanguage("en"), Loc.Lang == "en", "globe"));
+            lang.Items.Add(UI.Mi("Български", () => SetLanguage("bg"), Loc.Lang == "bg", "globe"));
             m.Items.Add(lang);
             m.Items.Add(new Separator());
 
-            m.Items.Add(UI.Mi(Loc.T("Стартирай с Windows", "Start with Windows"), () => Autostart.Set(!Autostart.Get()), Autostart.Get()));
+            m.Items.Add(UI.Mi(Loc.T("Стартирай с Windows", "Start with Windows"), () => Autostart.Set(!Autostart.Get()), Autostart.Get(), "power"));
             m.Items.Add(new Separator());
-            m.Items.Add(UI.Mi(Loc.T("Изход", "Exit"), Exit));
+            m.Items.Add(UI.Mi(Loc.T("Изход", "Exit"), Exit, false, "exit"));
             UI.KeepOnTop(m);
             return m;
         }

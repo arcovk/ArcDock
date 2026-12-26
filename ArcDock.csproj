@@ -11,10 +11,11 @@
     <Product>ArcDock</Product>
     <Version>2.0.0</Version>
     <ApplicationManifest>app.manifest</ApplicationManifest>
+    <NoWarn>$(NoWarn);WFAC010</NoWarn>
     <ApplicationIcon>ArcDock.ico</ApplicationIcon>
-    <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
+    <ConcurrentGarbageCollection>true</ConcurrentGarbageCollection>
     <ServerGarbageCollector>false</ServerGarbageCollector>
-    <TieredPGO>false</TieredPGO>
+    <TieredPGO>true</TieredPGO>
   </PropertyGroup>
   <ItemGroup>
     <Resource Include="ArcDock.ico" />

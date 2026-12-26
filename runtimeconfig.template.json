@@ -1,6 +1,6 @@
 {
   "configProperties": {
-    "System.GC.ConserveMemory": 5,
+    "System.GC.ConserveMemory": 2,
     "System.GC.RetainVM": false
   }
 }

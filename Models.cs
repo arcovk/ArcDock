@@ -29,11 +29,14 @@ namespace ArcDock
         public bool LabelTop { get; set; } = false;
         public bool ShowLabels { get; set; } = true;
         public bool LabelFrame { get; set; } = false;
+        public string LaunchEffect { get; set; } = "Press";
+        public string ReturnEffect { get; set; } = "Poof";
         public int SeparatorSize { get; set; } = 32;
         public int IconSize { get; set; } = 64;
         public int Columns { get; set; } = 1;
         public int PosterWidth { get; set; } = 140;
         public bool Locked { get; set; }
+        public bool Anchored { get; set; }
         public double X { get; set; } = 100;
         public double Y { get; set; } = 100;
         public List<DockItem> Items { get; set; } = new List<DockItem>();
@@ -44,6 +47,7 @@ namespace ArcDock
         public List<DockConfig> Docks { get; set; } = new List<DockConfig>();
         public string Theme { get; set; } = "Midnight";
         public string Language { get; set; } = "en";
+        public bool Initialized { get; set; }
 
         public static string Dir { get; } = System.IO.Path.Combine(AppContext.BaseDirectory, "Data");
         static string ConfigFile => System.IO.Path.Combine(Dir, "config.json");
@@ -55,6 +59,7 @@ namespace ArcDock
                 if (File.Exists(ConfigFile))
                 {
                     var cfg = JsonSerializer.Deserialize<AppConfig>(File.ReadAllText(ConfigFile)) ?? new AppConfig();
+                    if (cfg.Docks.Count > 0) cfg.Initialized = true;
                     foreach (var d in cfg.Docks)
                         foreach (var it in d.Items)
                         {

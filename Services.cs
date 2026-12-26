@@ -11,6 +11,7 @@ using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Interop;
+using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using Microsoft.Win32;
@@ -26,6 +27,7 @@ namespace ArcDock
                 string target = it.Path;
                 if (string.IsNullOrEmpty(target) && !string.IsNullOrEmpty(it.SteamAppId))
                     target = "steam://rungameid/" + it.SteamAppId;
+                if (string.IsNullOrEmpty(target)) return;
                 if (target.StartsWith("::{"))
                 {
                     Process.Start(new ProcessStartInfo("explorer.exe", "shell:" + target) { UseShellExecute = true });
@@ -65,7 +67,7 @@ namespace ArcDock
             if (h == IntPtr.Zero) return false;
             var root = GetAncestor(h, 2);
             if (root == IntPtr.Zero) root = h;
-            if (root == ownWindow) return true;
+            if (root == ownWindow) return false;
             var c = Class(root);
             return c == "Progman" || c == "WorkerW";
         }
@@ -97,6 +99,38 @@ namespace ArcDock
         [DllImport("user32.dll")] static extern IntPtr SetWinEventHook(uint evMin, uint evMax, IntPtr mod, WinEventProc cb, uint pid, uint tid, uint flags);
         public static IntPtr Hook(uint evMin, uint evMax, WinEventProc cb) => SetWinEventHook(evMin, evMax, IntPtr.Zero, cb, 0, 0, 0);
 
+        [StructLayout(LayoutKind.Sequential)] struct RECT { public int Left, Top, Right, Bottom; }
+        [StructLayout(LayoutKind.Sequential)] struct MONITORINFO { public int cbSize; public RECT rcMonitor, rcWork; public uint dwFlags; }
+        [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+        [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h, out RECT r);
+        [DllImport("user32.dll")] static extern IntPtr MonitorFromWindow(IntPtr h, uint flags);
+        [DllImport("user32.dll")] static extern bool GetMonitorInfo(IntPtr hMon, ref MONITORINFO mi);
+        [DllImport("shell32.dll")] static extern int SHQueryUserNotificationState(out int state);
+
+        public static IntPtr FullscreenMonitor()
+        {
+            var fg = GetForegroundWindow();
+            if (fg == IntPtr.Zero || !IsWindowVisible(fg) || IsIconic(fg)) return IntPtr.Zero;
+            GetWindowThreadProcessId(fg, out uint pid);
+            if (pid == (uint)Environment.ProcessId) return IntPtr.Zero;
+            var c = Class(fg);
+            if (c == "Progman" || c == "WorkerW" || c == "Shell_TrayWnd" || c == "Shell_SecondaryTrayWnd") return IntPtr.Zero;
+            var mon = MonitorFromWindow(fg, 2);
+            if (mon == IntPtr.Zero) return IntPtr.Zero;
+            try
+            {
+                if (SHQueryUserNotificationState(out int quns) == 0 && quns == 3)
+                    return mon;
+            }
+            catch { }
+            if ((GetWindowLong(fg, -16) & 0x00C00000) != 0) return IntPtr.Zero;
+            var mi = new MONITORINFO { cbSize = Marshal.SizeOf<MONITORINFO>() };
+            if (!GetMonitorInfo(mon, ref mi) || !GetWindowRect(fg, out RECT wr)) return IntPtr.Zero;
+            bool covers = wr.Left <= mi.rcMonitor.Left + 2 && wr.Top <= mi.rcMonitor.Top + 2 &&
+                          wr.Right >= mi.rcMonitor.Right - 2 && wr.Bottom >= mi.rcMonitor.Bottom - 2;
+            return covers ? mon : IntPtr.Zero;
+        }
+
         public static bool AnyAppWindow()
         {
             uint me = (uint)Environment.ProcessId;
@@ -122,12 +156,15 @@ namespace ArcDock
     public static class DesktopWatcher
     {
         public static event Action<bool> Changed;
+        public static event Action<IntPtr> FullscreenChanged;
         public static bool Shown { get; private set; }
+        public static IntPtr FullscreenMon { get; private set; }
 
         static readonly int[] delays = { 40, 120, 300 };
-        static DispatcherTimer idle, burst;
+        static DispatcherTimer idle, burst, showDelay;
         static Native.WinEventProc proc;
         static int step;
+        static long lastEventCheck;
 
         public static void Start()
         {
@@ -136,16 +173,24 @@ namespace ArcDock
             Native.Hook(0x0003, 0x0003, proc);
             Native.Hook(0x0016, 0x0017, proc);
             idle = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
-            idle.Tick += (s, e) => Check();
+            idle.Tick += (s, e) => Check(false);
             idle.Start();
             burst = new DispatcherTimer();
             burst.Tick += OnBurst;
-            Check();
+            showDelay = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(260) };
+            showDelay.Tick += (s, e) => { showDelay.Stop(); Check(true); };
+            Check(true);
         }
 
         static void OnEvent(IntPtr hook, uint ev, IntPtr hwnd, int idObject, int idChild, uint thread, uint time)
         {
-            Check();
+            if (idObject != 0 || idChild != 0) return;
+            long now = Environment.TickCount64;
+            if (now - lastEventCheck >= 100)
+            {
+                lastEventCheck = now;
+                Check(false);
+            }
             step = 0;
             burst.Stop();
             burst.Interval = TimeSpan.FromMilliseconds(delays[0]);
@@ -154,22 +199,40 @@ namespace ArcDock
 
         static void OnBurst(object sender, EventArgs e)
         {
-            Check();
+            Check(false);
             if (++step < delays.Length) burst.Interval = TimeSpan.FromMilliseconds(delays[step]);
             else burst.Stop();
         }
 
-        static void Check()
+        static void Check(bool immediate)
         {
-            bool now = !Native.AnyAppWindow();
-            if (now != Shown) { Shown = now; Changed?.Invoke(now); }
+            IntPtr fs = Native.FullscreenMonitor();
+            if (fs != FullscreenMon) { FullscreenMon = fs; FullscreenChanged?.Invoke(fs); }
+            bool now = fs == IntPtr.Zero && !Native.AnyAppWindow();
+            if (!now)
+            {
+                if (showDelay != null && showDelay.IsEnabled) showDelay.Stop();
+                if (Shown) { Shown = false; Changed?.Invoke(false); }
+            }
+            else if (!Shown)
+            {
+                if (immediate || showDelay == null)
+                {
+                    if (showDelay != null && showDelay.IsEnabled) showDelay.Stop();
+                    Shown = true;
+                    Changed?.Invoke(true);
+                }
+                else if (!showDelay.IsEnabled)
+                {
+                    showDelay.Start();
+                }
+            }
         }
     }
 
     public static class Memory
     {
-        [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
-        [DllImport("kernel32.dll")] static extern bool SetProcessWorkingSetSize(IntPtr process, IntPtr min, IntPtr max);
+        [DllImport("kernel32.dll")] static extern bool SetProcessWorkingSetSize(IntPtr h, IntPtr min, IntPtr max);
 
         static DateTime last = DateTime.UtcNow;
         static bool dirty = true;
@@ -178,16 +241,15 @@ namespace ArcDock
 
         public static void IdleTick()
         {
-            if (dirty && (DateTime.UtcNow - last).TotalSeconds >= 30) Trim();
+            if (DesktopWatcher.FullscreenMon != IntPtr.Zero) return;
+            if (dirty && (DateTime.UtcNow - last).TotalSeconds >= 12) Trim();
         }
 
         public static void Trim()
         {
             dirty = false;
-            GC.Collect(2, GCCollectionMode.Forced, true, true);
-            GC.WaitForPendingFinalizers();
-            GC.Collect();
-            SetProcessWorkingSetSize(GetCurrentProcess(), (IntPtr)(-1), (IntPtr)(-1));
+            GC.Collect(2, GCCollectionMode.Optimized, false);
+            try { SetProcessWorkingSetSize(Process.GetCurrentProcess().Handle, new IntPtr(-1), new IntPtr(-1)); } catch { }
         }
     }
 
@@ -228,10 +290,15 @@ namespace ArcDock
         static extern void SHCreateItemFromParsingName(string path, IntPtr pbc, ref Guid riid,
             [MarshalAs(UnmanagedType.Interface)] out IShellItemImageFactory ppv);
 
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        static extern uint PrivateExtractIcons(string lpszFile, int nIconIndex, int cxIcon, int cyIcon,
+            out IntPtr phicon, out uint piconid, uint nIcons, uint flags);
+
+        [DllImport("user32.dll")] static extern bool DestroyIcon(IntPtr hIcon);
         [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr h);
 
         static readonly int[] buckets = { 32, 48, 64, 96, 128, 192, 256 };
-        static readonly Dictionary<string, (int Size, BitmapSource Img)> cache = new Dictionary<string, (int, BitmapSource)>();
+        static readonly Dictionary<(string Path, int Size), (string Stamp, BitmapSource Bmp)> cache = new Dictionary<(string, int), (string, BitmapSource)>();
 
         static int Bucket(double pixels)
         {
@@ -239,16 +306,107 @@ namespace ArcDock
             return 256;
         }
 
+        static string FileStamp(string p)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(p) || p.StartsWith("::{")) return "";
+                if (File.Exists(p)) return File.GetLastWriteTimeUtc(p).Ticks + ":" + new FileInfo(p).Length;
+                if (Directory.Exists(p)) return Directory.GetLastWriteTimeUtc(p).Ticks.ToString();
+            }
+            catch { }
+            return "";
+        }
+
+        public static void Invalidate(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return;
+            foreach (var k in cache.Keys.Where(x => string.Equals(x.Path, path, StringComparison.OrdinalIgnoreCase)).ToList())
+                cache.Remove(k);
+        }
+
         public static BitmapSource Get(string path, double pixels)
         {
             if (string.IsNullOrEmpty(path)) return null;
             int size = Bucket(pixels);
-            if (cache.TryGetValue(path, out var hit) && hit.Size == size) return hit.Img;
+            var (resolved, iconIdx) = ResolveIconSpec(path);
+            string stamp = FileStamp(path) + "|" + resolved + "|" + iconIdx + "|" + FileStamp(resolved);
+            var key = (path, size);
+            if (cache.TryGetValue(key, out var hit) && hit.Stamp == stamp) return hit.Bmp;
             BitmapSource r = null;
-            try { r = Shell(ResolveIconPath(path), size); } catch { }
-            if (r == null) { try { r = Shell(path, size); } catch { } }
-            if (r != null) cache[path] = (size, r);
+            if (iconIdx != int.MinValue && !string.IsNullOrEmpty(resolved) && File.Exists(resolved))
+            {
+                try { r = ExtractIcon(resolved, iconIdx, size); } catch { }
+            }
+            if (r == null) { try { r = Shell(resolved, size); } catch { } }
+            if (r == null && !string.Equals(resolved, path, StringComparison.OrdinalIgnoreCase))
+            {
+                try { r = Shell(path, size); } catch { }
+            }
+            r = StripShellBox(r);
+            if (r != null) cache[key] = (stamp, r);
             return r;
+        }
+
+        static BitmapSource ExtractIcon(string file, int index, int size)
+        {
+            uint count = PrivateExtractIcons(file, index, size, size, out IntPtr hIcon, out _, 1, 0);
+            if (count == 0 || hIcon == IntPtr.Zero) return null;
+            try
+            {
+                var src = Imaging.CreateBitmapSourceFromHIcon(hIcon, Int32Rect.Empty, BitmapSizeOptions.FromEmptyOptions());
+                src.Freeze();
+                return src;
+            }
+            finally { DestroyIcon(hIcon); }
+        }
+
+        static BitmapSource StripShellBox(BitmapSource src)
+        {
+            if (src == null || src.PixelWidth < 128 || src.PixelHeight < 128) return src;
+            try
+            {
+                BitmapSource work = src.Format.BitsPerPixel == 32
+                    ? src
+                    : new FormatConvertedBitmap(src, PixelFormats.Pbgra32, null, 0);
+                int w = work.PixelWidth, h = work.PixelHeight;
+                int stride = w * 4;
+                byte[] px = new byte[h * stride];
+                work.CopyPixels(px, stride, 0);
+
+                const int rim = 6;
+                int minX = w, minY = h, maxX = -1, maxY = -1;
+                for (int y = rim; y < h - rim; y++)
+                {
+                    int row = y * stride;
+                    for (int x = rim; x < w - rim; x++)
+                    {
+                        if (px[row + x * 4 + 3] > 8)
+                        {
+                            if (x < minX) minX = x;
+                            if (x > maxX) maxX = x;
+                            if (y < minY) minY = y;
+                            if (y > maxY) maxY = y;
+                        }
+                    }
+                }
+                if (maxX < minX || maxY < minY) return src;
+                int bw = maxX - minX + 1, bh = maxY - minY + 1;
+                if (bw <= w * 0.45 && bh <= h * 0.45 &&
+                    minX >= w * 0.22 && maxX <= w * 0.78 &&
+                    minY >= h * 0.22 && maxY <= h * 0.78)
+                {
+                    int side = Math.Min(Math.Min(w - rim * 2, h - rim * 2), Math.Max(bw, bh) + 4);
+                    int cx = (minX + maxX) / 2, cy = (minY + maxY) / 2;
+                    int x0 = Math.Clamp(cx - side / 2, rim, w - rim - side);
+                    int y0 = Math.Clamp(cy - side / 2, rim, h - rim - side);
+                    var crop = new CroppedBitmap(work, new Int32Rect(x0, y0, side, side));
+                    crop.Freeze();
+                    return crop;
+                }
+            }
+            catch { }
+            return src;
         }
 
         static BitmapSource Shell(string path, int size)
@@ -270,7 +428,7 @@ namespace ArcDock
             finally { Marshal.ReleaseComObject(f); }
         }
 
-        static void ReadLink(string lnk, out string target, out string icon)
+        static void ReadLink(string lnk, out string target, out string icon, out int iconIdx)
         {
             var link = (IShellLinkW)new ShellLink();
             try
@@ -280,7 +438,7 @@ namespace ArcDock
                 link.GetPath(sb, sb.Capacity, IntPtr.Zero, 0);
                 target = sb.ToString();
                 sb.Clear();
-                link.GetIconLocation(sb, sb.Capacity, out _);
+                link.GetIconLocation(sb, sb.Capacity, out iconIdx);
                 icon = sb.ToString();
             }
             finally { Marshal.ReleaseComObject(link); }
@@ -288,38 +446,48 @@ namespace ArcDock
 
         public static string ShortcutTarget(string lnk)
         {
-            try { ReadLink(lnk, out var target, out _); return target; }
+            try { ReadLink(lnk, out var target, out _, out _); return target; }
             catch { return null; }
         }
 
-        static string ResolveIconPath(string p)
+        static (string Path, int IconIdx) ResolveIconSpec(string p)
         {
             try
             {
                 var ext = Path.GetExtension(p).ToLowerInvariant();
                 if (ext == ".lnk")
                 {
-                    ReadLink(p, out var t, out var icon);
+                    ReadLink(p, out var t, out var icon, out int idx);
                     string ico = Environment.ExpandEnvironmentVariables(icon ?? "");
                     if (!string.IsNullOrEmpty(ico))
                     {
                         var ip = ico.Split(',')[0].Trim();
-                        if (ip.EndsWith(".ico", StringComparison.OrdinalIgnoreCase) && File.Exists(ip)) return ip;
+                        if (File.Exists(ip))
+                        {
+                            if (ip.EndsWith(".ico", StringComparison.OrdinalIgnoreCase)) return (ip, int.MinValue);
+                            bool isTargetZero = !string.IsNullOrEmpty(t) && string.Equals(ip, t, StringComparison.OrdinalIgnoreCase) && idx == 0;
+                            if (!isTargetZero) return (ip, idx);
+                        }
                     }
-                    if (!string.IsNullOrEmpty(t) && (File.Exists(t) || Directory.Exists(t))) return t;
+                    if (!string.IsNullOrEmpty(t) && (File.Exists(t) || Directory.Exists(t))) return (t, int.MinValue);
                 }
                 else if (ext == ".url")
                 {
+                    string file = null;
+                    int idx = 0;
                     foreach (var line in File.ReadLines(p))
+                    {
                         if (line.StartsWith("IconFile=", StringComparison.OrdinalIgnoreCase))
-                        {
-                            var f = line.Substring(9).Trim();
-                            if (File.Exists(f)) return f;
-                        }
+                            file = Environment.ExpandEnvironmentVariables(line.Substring(9).Trim());
+                        else if (line.StartsWith("IconIndex=", StringComparison.OrdinalIgnoreCase))
+                            int.TryParse(line.Substring(10).Trim(), out idx);
+                    }
+                    if (!string.IsNullOrEmpty(file) && File.Exists(file))
+                        return file.EndsWith(".ico", StringComparison.OrdinalIgnoreCase) ? (file, int.MinValue) : (file, idx);
                 }
             }
             catch { }
-            return p;
+            return (p, int.MinValue);
         }
     }
 
@@ -471,14 +639,47 @@ namespace ArcDock
             return null;
         }
 
+        static string EpicNameFromInstall(string path)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(path)) return null;
+                var p = path;
+                if (p.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase)) p = IconLoader.ShortcutTarget(p) ?? p;
+                var manifestsDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+                    "Epic", "EpicGamesLauncher", "Data", "Manifests");
+                if (!Directory.Exists(manifestsDir)) return null;
+                var fullP = Path.GetFullPath(p);
+                foreach (var f in Directory.EnumerateFiles(manifestsDir, "*.item"))
+                {
+                    try
+                    {
+                        using var doc = JsonDocument.Parse(File.ReadAllText(f));
+                        if (!doc.RootElement.TryGetProperty("InstallLocation", out var il) ||
+                            !doc.RootElement.TryGetProperty("DisplayName", out var dn)) continue;
+                        var loc = il.GetString();
+                        var name = dn.GetString();
+                        if (string.IsNullOrWhiteSpace(loc) || string.IsNullOrWhiteSpace(name)) continue;
+                        var fullLoc = Path.GetFullPath(loc).TrimEnd('\\') + "\\";
+                        if (fullP.StartsWith(fullLoc, StringComparison.OrdinalIgnoreCase)) return name;
+                    }
+                    catch { }
+                }
+            }
+            catch { }
+            return null;
+        }
+
         static IEnumerable<string> Candidates(DockItem it)
         {
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var raw in new[] { it.SourceName, it.Name })
+            var epic = EpicNameFromInstall(it.Path);
+            foreach (var raw in new[] { epic, it.SourceName, it.Name })
             {
                 if (string.IsNullOrWhiteSpace(raw)) continue;
                 var s = raw.Replace("™", "").Replace("®", "").Replace("©", "").Replace('_', ' ');
-                s = Regex.Replace(s, @"\s*[-–]\s*Shortcut\b", "", RegexOptions.IgnoreCase);
+                s = Regex.Replace(s, @"^\s*(?:Play|Launch|Start)\s+", "", RegexOptions.IgnoreCase);
+                s = Regex.Replace(s, @"\s*[-–]\s*(?:Shortcut|Epic Games|GOG|Steam)\b", "", RegexOptions.IgnoreCase);
                 s = Regex.Replace(s, @"\bShortcut\b", "", RegexOptions.IgnoreCase);
                 s = Regex.Replace(s, @"\s*\(\d+\)\s*$", "");
                 s = Regex.Replace(s, @"\s+", " ").Trim();
@@ -495,16 +696,48 @@ namespace ArcDock
             var url = "https://store.steampowered.com/api/storesearch/?term=" + Uri.EscapeDataString(name) + "&l=english&cc=us";
             var json = await http.GetStringAsync(url);
             using var doc = JsonDocument.Parse(json);
-            if (doc.RootElement.TryGetProperty("items", out var items) && items.GetArrayLength() > 0)
-                return items[0].GetProperty("id").GetInt32().ToString();
-            return null;
+            if (!doc.RootElement.TryGetProperty("items", out var items) || items.GetArrayLength() == 0) return null;
+            foreach (var item in items.EnumerateArray())
+            {
+                if (item.TryGetProperty("type", out var t) && string.Equals(t.GetString(), "app", StringComparison.OrdinalIgnoreCase))
+                    return item.GetProperty("id").GetInt32().ToString();
+            }
+            return items[0].GetProperty("id").GetInt32().ToString();
+        }
+
+        static string ExtFromBytes(byte[] b, string url)
+        {
+            if (b.Length >= 4 && b[0] == 0x89 && b[1] == 0x50 && b[2] == 0x4E && b[3] == 0x47) return ".png";
+            if (b.Length >= 12 && b[0] == 0x52 && b[1] == 0x49 && b[2] == 0x46 && b[3] == 0x46) return null;
+            if (b.Length >= 2 && b[0] == 0xFF && b[1] == 0xD8) return ".jpg";
+            var low = (url ?? "").ToLowerInvariant();
+            if (low.Contains(".png")) return ".png";
+            if (low.Contains(".webp")) return null;
+            return ".jpg";
+        }
+
+        static async Task<string> TryUrlExt(string url, string dstStem)
+        {
+            try
+            {
+                using var r = await http.GetAsync(url);
+                if (!r.IsSuccessStatusCode) return null;
+                var bytes = await r.Content.ReadAsByteArrayAsync();
+                if (bytes.Length < 2000) return null;
+                var ext = ExtFromBytes(bytes, url);
+                if (ext == null) return null;
+                var dst = dstStem + ext;
+                File.WriteAllBytes(dst, bytes);
+                return dst;
+            }
+            catch { return null; }
         }
 
         static async Task<bool> TryUrl(string url, string dst)
         {
             try
             {
-                var r = await http.GetAsync(url);
+                using var r = await http.GetAsync(url);
                 if (!r.IsSuccessStatusCode) return false;
                 var bytes = await r.Content.ReadAsByteArrayAsync();
                 if (bytes.Length < 2000) return false;
@@ -512,6 +745,59 @@ namespace ArcDock
                 return true;
             }
             catch { return false; }
+        }
+
+        static async Task<string> SearchGogCover(string name, string dstStem)
+        {
+            try
+            {
+                var url = "https://catalog.gog.com/v1/catalog?limit=5&order=desc:score&productType=in:game,pack&query=like:" + Uri.EscapeDataString(name);
+                var json = await http.GetStringAsync(url);
+                using var doc = JsonDocument.Parse(json);
+                if (!doc.RootElement.TryGetProperty("products", out var prods) || prods.GetArrayLength() == 0) return null;
+                foreach (var p in prods.EnumerateArray())
+                {
+                    if (p.TryGetProperty("coverVertical", out var cv))
+                    {
+                        var imgUrl = cv.GetString();
+                        if (!string.IsNullOrEmpty(imgUrl))
+                        {
+                            var saved = await TryUrlExt(imgUrl, dstStem);
+                            if (saved != null) return saved;
+                        }
+                    }
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        static async Task<string> SearchWikiCover(string name, string dstStem)
+        {
+            try
+            {
+                var url = "https://en.wikipedia.org/w/api.php?action=query&format=json&generator=search&gsrsearch="
+                        + Uri.EscapeDataString(name + " video game")
+                        + "&gsrlimit=4&prop=pageimages&piprop=thumbnail&pithumbsize=600";
+                var json = await http.GetStringAsync(url);
+                using var doc = JsonDocument.Parse(json);
+                if (!doc.RootElement.TryGetProperty("query", out var q) || !q.TryGetProperty("pages", out var pages)) return null;
+                foreach (var prop in pages.EnumerateObject())
+                {
+                    if (!prop.Value.TryGetProperty("thumbnail", out var th)) continue;
+                    int w = th.TryGetProperty("width", out var wp) ? wp.GetInt32() : 0;
+                    int h = th.TryGetProperty("height", out var hp) ? hp.GetInt32() : 0;
+                    if (w <= 0 || h < w * 0.92) continue;
+                    var src = th.TryGetProperty("source", out var sp) ? sp.GetString() : null;
+                    if (string.IsNullOrEmpty(src)) continue;
+                    var low = src.ToLowerInvariant();
+                    if (!low.EndsWith(".jpg") && !low.EndsWith(".jpeg") && !low.EndsWith(".png")) continue;
+                    var saved = await TryUrlExt(src, dstStem);
+                    if (saved != null) return saved;
+                }
+            }
+            catch { }
+            return null;
         }
 
         static async Task<bool> Download(string id, string dst)
@@ -551,17 +837,18 @@ namespace ArcDock
                 string id = it.SteamAppId ?? AppIdFromUrl(it.Path) ?? AppIdFromInstall(it.Path);
                 var ids = new List<string>();
                 if (id != null) ids.Add(id);
-
-                foreach (var cand in Candidates(it))
+                else
+                {
+                    foreach (var cand in Candidates(it))
                     {
                         try
                         {
                             var found = await SearchAppId(cand);
-                            if (found != null && !ids.Contains(found)) ids.Add(found);
-                            if (ids.Count > 0 && id == null) break;
+                            if (found != null && !ids.Contains(found)) { ids.Add(found); break; }
                         }
                         catch { }
                     }
+                }
 
                 foreach (var cur in ids)
                 {
@@ -575,6 +862,18 @@ namespace ArcDock
                     }
                     var jpg = Path.Combine(Dir, cur + ".jpg");
                     if (await Download(cur, jpg)) { it.PosterPath = jpg; it.SteamAppId = cur; return true; }
+                }
+
+                var stem = Path.Combine(Dir, it.Id);
+                foreach (var cand in Candidates(it))
+                {
+                    var gog = await SearchGogCover(cand, stem);
+                    if (gog != null) { it.PosterPath = gog; return true; }
+                }
+                foreach (var cand in Candidates(it))
+                {
+                    var wiki = await SearchWikiCover(cand, stem);
+                    if (wiki != null) { it.PosterPath = wiki; return true; }
                 }
             }
             catch { }
